@@ -22,17 +22,22 @@ EXIT_CLEAN=0
 EXIT_ABNORMALITIES=1
 EXIT_USAGE=2
 
-USAGE="Usage: sudo $0 [--no-color] [--quick]
+USAGE="Usage: sudo $0 [--no-color] [--quick] [--cve]
   --no-color  plain text output
   --quick     skip the full-disk SUID/SGID and world-writable scans
+  --cve       check pending security updates against CISA's list of actively
+              exploited CVEs. Goes online: downloads that list and lets the
+              package manager refresh its metadata. Other checks stay offline.
 Exit status: $EXIT_CLEAN no abnormalities, $EXIT_ABNORMALITIES abnormalities found, $EXIT_USAGE bad option"
 
 # Options are parsed before the color block so --no-color takes effect there.
 QUICK_MODE=0
+CVE_MODE=0
 for arg in "$@"; do
     case "$arg" in
         --no-color) NO_COLOR=1 ;;
         --quick) QUICK_MODE=1 ;;
+        --cve) CVE_MODE=1 ;;
         -h|--help) echo "$USAGE"; exit "$EXIT_CLEAN" ;;
         *) echo "sysdebug: unknown option '$arg'" >&2; echo "$USAGE" >&2; exit "$EXIT_USAGE" ;;
     esac
@@ -1136,6 +1141,187 @@ check_hidden_files() {
     fi
 }
 
+# --- Vulnerability check (--cve) -------------------------------------------
+# CVEs are matched through the distro's own advisories, not by comparing
+# package versions with NVD: distros backport fixes without changing the
+# upstream version, so version matching reports CVEs that are already fixed.
+
+# CISA Known Exploited Vulnerabilities: CVEs being attacked in the wild.
+KEV_URL="https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+KEV_MAX_AGE_MINUTES=1440        # refresh the cached copy once a day
+KEV_STALE_DAYS=7                # warn when the copy in use is older than this
+KEV_MIN_ENTRIES=500             # a real catalog has over 1000; fewer means a bad download
+CVE_ID_REGEX='CVE-[0-9]{4}-[0-9]{4,}'
+# Fedora, EPEL, RHEL and its rebuilds
+ADVISORY_ID_REGEX='(FEDORA(-EPEL)?-[0-9]{4}-[0-9a-f]+|(RHSA|RLSA|ALSA|ELSA)-[0-9]{4}:[0-9]+)'
+
+# Set by pending_security_updates
+PENDING_SOURCE=""
+ALL_PENDING_CVES=""
+SEVERE_PENDING_CVES=""
+SEVERE_PENDING_ITEMS=""
+
+kev_cache_file() {
+    if [[ $EUID -eq 0 ]]; then
+        echo /var/cache/sysdebug/known_exploited_vulnerabilities.json
+    else
+        echo "${XDG_CACHE_HOME:-$HOME/.cache}/sysdebug/known_exploited_vulnerabilities.json"
+    fi
+}
+
+# Succeed when $1 looks like the KEV catalog: the JSON is only ever grepped
+# for CVE IDs, never executed, but a captive portal page must not replace it.
+kev_file_is_valid() {
+    grep -q '"catalogVersion"' "$1" 2>/dev/null || return 1
+    [[ $(grep -oE "$CVE_ID_REGEX" "$1" | sort -u | wc -l) -ge $KEV_MIN_ENTRIES ]]
+}
+
+# Fetch $1 to file $2 over HTTPS only (redirects included).
+download_https() {
+    if command_exists curl; then
+        curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error \
+            --location --max-time 60 --output "$2" "$1"
+    elif command_exists wget; then
+        wget --https-only --timeout=60 --quiet --output-document="$2" "$1"
+    else
+        echo "neither curl nor wget is installed" >&2
+        return 1
+    fi
+}
+
+# Refresh the cached KEV catalog when it is older than a day. Keeps the old
+# copy if the download fails, so offline runs still have something to use.
+update_kev_cache() {
+    local cache_file="$1" temp_file
+    if [[ -n "$(find "$cache_file" -mmin -"$KEV_MAX_AGE_MINUTES" 2>/dev/null)" ]]; then
+        echo -e "  CISA KEV list: cached copy is less than a day old"
+        return 0
+    fi
+    if ! mkdir -p "${cache_file%/*}" || ! temp_file=$(mktemp "$cache_file.XXXXXX"); then
+        echo -e "  ${YELLOW}Cannot write the KEV cache at ${cache_file%/*}${NC}"
+        return 1
+    fi
+    echo -e "  Downloading CISA KEV list from ${KEV_URL%%/sites*}..."
+    if download_https "$KEV_URL" "$temp_file" && kev_file_is_valid "$temp_file"; then
+        chmod 644 "$temp_file"
+        mv -f "$temp_file" "$cache_file"
+        echo -e "  ${GREEN}✓ KEV list updated${NC}"
+        return 0
+    fi
+    rm -f "$temp_file"
+    # Outbound firewalls (OpenSnitch and the like) commonly block this
+    echo -e "  ${YELLOW}KEV download failed or was not a valid catalog (blocked by an outbound firewall?)${NC}"
+    return 1
+}
+
+# Fill the PENDING_* globals from the package manager's security data.
+# Returns 1 when no supported tool could answer.
+pending_security_updates() {
+    local all_output severe_output
+    if command_exists dnf5 || { command_exists dnf && dnf --version 2>/dev/null | grep -q dnf5; }; then
+        PENDING_SOURCE="dnf5 advisories"
+        all_output=$(dnf -q advisory info --security 2>/dev/null) || return 1
+        severe_output=$(dnf -q advisory info --security --advisory-severities=critical,important 2>/dev/null) || return 1
+        SEVERE_PENDING_ITEMS=$(grep -oE "$ADVISORY_ID_REGEX" <<< "$severe_output" | sort -u)
+    elif command_exists dnf; then
+        PENDING_SOURCE="dnf advisories"
+        all_output=$(dnf -q updateinfo info --security 2>/dev/null) || return 1
+        severe_output=$(dnf -q updateinfo info --security --sec-severity=Critical --sec-severity=Important 2>/dev/null) || return 1
+        SEVERE_PENDING_ITEMS=$(grep -oE "$ADVISORY_ID_REGEX" <<< "$severe_output" | sort -u)
+    elif command_exists debsecan; then
+        # Lines look like: CVE-2024-1234 openssl (fixed, high urgency)
+        PENDING_SOURCE="debsecan"
+        local codename
+        codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release 2>/dev/null | tr -d '"')
+        all_output=$(debsecan ${codename:+--suite "$codename"} --only-fixed 2>/dev/null) || return 1
+        severe_output=$(grep 'high urgency' <<< "$all_output")
+        SEVERE_PENDING_ITEMS=$(grep -oE "$CVE_ID_REGEX" <<< "$severe_output" | sort -u)
+    elif command_exists arch-audit; then
+        # Lines look like: Package curl is affected by CVE-2023-38545. High risk!
+        PENDING_SOURCE="arch-audit"
+        all_output=$(arch-audit --upgradable 2>/dev/null) || return 1
+        severe_output=$(grep -E '(High|Critical) risk' <<< "$all_output")
+        SEVERE_PENDING_ITEMS=$(grep -oE '^Package [^ ]+' <<< "$severe_output" | sort -u)
+    else
+        return 1
+    fi
+    ALL_PENDING_CVES=$(grep -oE "$CVE_ID_REGEX" <<< "$all_output" | sort -u)
+    SEVERE_PENDING_CVES=$(grep -oE "$CVE_ID_REGEX" <<< "$severe_output" | sort -u)
+}
+
+# Print "<running> <newest installed>" kernel versions when a reboot is needed
+# to run the newest installed kernel; print nothing otherwise.
+kernel_reboot_needed() {
+    local running newest
+    running=$(uname -r)
+    if [[ -e /run/reboot-required ]] || [[ -e /var/run/reboot-required ]]; then
+        echo "$running (/run/reboot-required is set)"
+    elif command_exists rpm && rpm -q kernel-core >/dev/null 2>&1; then
+        newest=$(rpm -q kernel-core --qf '%{INSTALLTIME} %{VERSION}-%{RELEASE}.%{ARCH}\n' | sort -n | tail -1 | cut -d' ' -f2)
+        [[ -n "$newest" ]] && [[ "$newest" != "$running" ]] && echo "$running $newest"
+    elif [[ -d /usr/lib/modules ]] && [[ ! -d "/usr/lib/modules/$running" ]]; then
+        # Arch removes the running kernel's modules when it upgrades
+        echo "$running (its modules are gone: kernel was upgraded)"
+    fi
+}
+
+check_vulnerabilities() {
+    print_section "🧬 VULNERABILITIES (--cve)"
+
+    # Package manager advisories (need root on Fedora/RHEL)
+    if ! pending_security_updates; then
+        echo -e "  ${YELLOW}Skipped: no supported advisory tool answered (dnf as root, debsecan, arch-audit)${NC}"
+        INCOMPLETE_REASONS+=("Security advisory check skipped (no advisory data${PENDING_SOURCE:+ from $PENDING_SOURCE})")
+    else
+        local all_count severe_count severe_cve_count
+        all_count=$(grep -c . <<< "$ALL_PENDING_CVES")
+        severe_count=$(grep -c . <<< "$SEVERE_PENDING_ITEMS")
+        severe_cve_count=$(grep -c . <<< "$SEVERE_PENDING_CVES")
+        echo -e "${GREEN}Pending security fixes ($PENDING_SOURCE):${NC} $all_count CVE(s); $severe_count critical/important item(s) covering $severe_cve_count CVE(s)"
+        while read -r item; do
+            [[ -n "$item" ]] && echo -e "  ${YELLOW}• $(sanitize "$item")${NC}"
+        done < <(head -15 <<< "$SEVERE_PENDING_ITEMS")
+        [[ $severe_count -gt 15 ]] && echo "  ... and $((severe_count - 15)) more"
+        if [[ $severe_count -gt 0 ]]; then
+            add_abnormality "$severe_count critical/important security update(s) pending ($severe_cve_count CVEs) - install updates"
+        fi
+    fi
+
+    # Cross-reference with CISA KEV
+    echo -e "\n${GREEN}Actively exploited CVEs (CISA KEV):${NC}"
+    local kev_file
+    kev_file=$(kev_cache_file)
+    update_kev_cache "$kev_file"
+    if ! kev_file_is_valid "$kev_file"; then
+        echo -e "  ${YELLOW}Skipped: no usable copy of the KEV list${NC}"
+        INCOMPLETE_REASONS+=("KEV cross-check skipped (list could not be downloaded)")
+    else
+        if [[ -z "$(find "$kev_file" -mtime -"$KEV_STALE_DAYS" 2>/dev/null)" ]]; then
+            echo -e "  ${YELLOW}Using a KEV list older than $KEV_STALE_DAYS days: newly exploited CVEs may be missing${NC}"
+        fi
+        local kev_matches=0 cve
+        if [[ -n "$ALL_PENDING_CVES" ]]; then
+            while read -r cve; do
+                echo -e "  ${RED}⚠️  $cve is being exploited in the wild and its fix is not installed${NC}"
+                add_abnormality "Actively exploited CVE pending a fix (CISA KEV): $cve - update now"
+                kev_matches=$((kev_matches + 1))
+            done < <(grep -oE "$CVE_ID_REGEX" "$kev_file" | sort -u | comm -12 - <(echo "$ALL_PENDING_CVES"))
+        fi
+        [[ $kev_matches -eq 0 ]] && echo -e "  ${GREEN}✓ No pending CVE is on the KEV list${NC}"
+    fi
+
+    # Kernel fixes only apply after a reboot
+    echo -e "\n${GREEN}Kernel:${NC}"
+    local reboot_info
+    reboot_info=$(kernel_reboot_needed)
+    if [[ -n "$reboot_info" ]]; then
+        echo -e "  ${YELLOW}Running ${reboot_info%% *}, but a newer kernel is installed: ${reboot_info#* }${NC}"
+        add_abnormality "Reboot needed to run the newest installed kernel (running ${reboot_info%% *})"
+    else
+        echo -e "  ${GREEN}✓ Running the newest installed kernel ($(uname -r))${NC}"
+    fi
+}
+
 print_summary() {
     echo -e "\n${BOLD}${MAGENTA}════════════════════════════════════════════════════════════${NC}"
     echo -e "${BOLD}${MAGENTA}  📊 ABNORMALITY SUMMARY${NC}"
@@ -1192,6 +1378,7 @@ main() {
     check_login_history
     check_world_writable
     check_hidden_files
+    [[ $CVE_MODE -eq 1 ]] && check_vulnerabilities
 
     print_summary
 

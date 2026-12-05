@@ -19,7 +19,7 @@ It helps others find it and motivates continued development.
 |----------|--------|
 | **Network** | Active connections, listening ports, ARP cache, DNS config, firewall status |
 | **Security** | SUID binaries, SSH keys, cron jobs, sudoers, world-writable files |
-| **System** | CPU/Memory/Disk usage, top processes, load average, kernel messages |
+| **System** | CPU/Memory/Disk usage, top CPU processes, top memory users by program, load average, kernel messages |
 | **Threat Detection** | Suspicious ports, ARP spoofing, hidden files, processes from /tmp |
 
 ## Requirements
@@ -72,6 +72,19 @@ sudo ./sysdebug.sh --quick
 
 # Plain text output (no colors)
 sudo ./sysdebug.sh --no-color
+
+# Also check for vulnerabilities (goes online, see below)
+sudo ./sysdebug.sh --cve
 ```
+
+### Vulnerability check (`--cve`)
+
+Off by default, because it is the only part of the script that uses the network.
+
+- **Pending security fixes** come from the distro's own advisory data: `dnf` on Fedora/RHEL (needs root), `debsecan` on Debian/Ubuntu, `arch-audit` on Arch. Critical and important ones are reported as abnormalities. Versions are not matched against NVD directly, because distros backport fixes without changing version numbers and that would report CVEs that are already fixed.
+- **Actively exploited CVEs:** the pending CVEs are cross-checked against CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) list. It is downloaded over HTTPS at most once a day and cached in `/var/cache/sysdebug/` (root) or `~/.cache/sysdebug/`; if the download fails, the cached copy is used.
+- **Kernel:** reports when a newer kernel is installed than the one running, since kernel fixes need a reboot.
+
+An outbound firewall (OpenSnitch, for example) may need to allow `curl` to reach `www.cisa.gov`.
 
 Exit status: `0` no abnormalities, `1` abnormalities found, `2` bad option. Use it to alert from cron or monitoring.
