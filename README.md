@@ -66,9 +66,6 @@ The package manager also refreshes its metadata during this check. With an outbo
 ## Screenshots
 
 <details>
-<summary>📸 Click to view screenshots</summary>
-
-<details>
 <summary>System overview and memory per program</summary>
 
 <img src="images/overview.png" alt="Overview">
@@ -120,8 +117,6 @@ The package manager also refreshes its metadata during this check. With an outbo
 <summary>Vulnerability check and summary</summary>
 
 <img src="images/cve.png" alt="CVE check">
-</details>
-
 </details>
 
 ## Also from me
