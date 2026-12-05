@@ -70,15 +70,15 @@ The package manager also refreshes its metadata during this check. With an outbo
 
 | Section | Screenshot |
 |---------|------------|
-| System overview and memory per program | ![Overview](images/overview.png) |
-| Network | ![Network](images/network.png) |
-| Established connections | ![Connections](images/connections.png) |
-| Listening ports | ![Listening](images/listening.png) |
-| Firewall | ![Firewall](images/firewall.png) |
-| Processes | ![Process](images/process.png) |
-| SSH keys, sudoers and login history | ![History](images/history.png) |
-| Cron jobs and systemd timers | ![Crontab](images/crontab.png) |
-| Vulnerability check and summary | ![CVE check](images/cve.png) |
+| System overview, memory per program, disk | ![Overview: hostname, OS and kernel, load average, memory, the top memory users by program measured as PSS, and disk usage with a nearly full USB drive flagged as an abnormality.](images/overview.png) |
+| Network interfaces and ARP cache | ![Network section: local IP addresses, interfaces, the ARP cache with an incomplete entry noted, and the ARP spoofing check passing.](images/network.png) |
+| Established connections | ![Established connections from ss, each public one labelled as a public internet connection.](images/connections.png) |
+| Listening ports | ![Listening ports with the program that owns each one.](images/listening.png) |
+| Firewall and DNS | ![Firewall check reading iptables, nftables and firewalld and reporting that incoming traffic is filtered, then the DNS servers with the local resolver labelled.](images/firewall.png) |
+| Processes | ![Top CPU processes, then the check for processes running from /tmp, /dev/shm or a deleted file, which finds none.](images/process.png) |
+| SSH keys, sudoers and logins | ![Authorized SSH keys with their owner and key count, the UID 0 and empty-password checks, the sudoers rules, and recent logins.](images/history.png) |
+| Cron jobs and systemd timers | ![System cron jobs and the commands each systemd timer runs.](images/crontab.png) |
+| Vulnerability check (--cve) and summary | ![The --cve section: three pending Fedora security advisories, none on CISA's known exploited list, the newest kernel running; then the abnormality summary.](images/cve.png) |
 
 </details>
 
