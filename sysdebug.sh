@@ -543,7 +543,7 @@ disk_usage() {
         while read -r line; do
             device="${line%% *}"
             if [[ $line == *"Filesystem"* ]]; then
-                echo -e "${CYAN}$line${NC}"
+                echo -e "${CYAN}$(sanitize "$line")${NC}"
             elif [[ $line == *"100%"* ]] || [[ $line == *"9"?"%"* ]]; then
                 echo -e "${RED}$(sanitize "$line")${NC}"
                 if [[ -z "${reported_devices[$device]}" ]]; then
@@ -753,6 +753,14 @@ check_crontabs() {
     fi
 }
 
+# Succeed when $1 is a regular file (not a symlink) owned by root, under a
+# system directory, and not writable by group or others: a place only root
+# or the package manager can put a binary.
+is_root_owned_system_file() {
+    [[ "$1" =~ ^/(usr|bin|sbin|lib|lib64|opt)/ ]] || return 1
+    [[ -n "$(find "$1" -maxdepth 0 -type f -user root ! -perm -020 ! -perm -002 2>/dev/null)" ]]
+}
+
 check_tmp_processes() {
     print_section "👻 PROCESSES RUNNING FROM SUSPICIOUS LOCATIONS"
 
@@ -771,12 +779,13 @@ check_tmp_processes() {
             pid=$(echo "$procpath" | grep -oE '[0-9]+')
             cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | head -c 80)
 
-            # "(deleted)" with a file back at the same path is a binary replaced
-            # by a package update: routine, the process just needs a restart.
-            # memfd and temp-dir binaries, or a path now gone, stay suspicious.
+            # "(deleted)" with a root-owned system file back at the same path is
+            # a binary replaced by a package update: routine, the process just
+            # needs a restart. Anywhere else a user could delete their own
+            # running binary and drop a decoy at the path, so it stays
+            # suspicious, as do memfd and temp-dir binaries.
             original_path="${target% (deleted)}"
-            if [[ "$target" == *" (deleted)" ]] && [[ "$original_path" == /* ]] \
-                && [[ ! "$original_path" =~ ^(/tmp|/dev/shm|/var/tmp) ]] && [[ -e "$original_path" ]]; then
+            if [[ "$target" == *" (deleted)" ]] && is_root_owned_system_file "$original_path"; then
                 echo -e "  ${YELLOW}PID $pid runs an old copy of $(sanitize "$original_path") (updated on disk; restart it)${NC}"
             elif [[ "$target" =~ ^(/tmp|/dev/shm|/var/tmp) ]] || [[ "$target" == *"(deleted)"* ]]; then
                 echo -e "  ${RED}⚠️  PID $pid binary: $(sanitize "$target")${NC}"
@@ -885,6 +894,8 @@ sudo_rule_is_whitelisted() {
         [[ -z "$token" ]] && continue
         [[ "$token" =~ $SUDO_TAG_REGEX ]] && continue
         [[ "$token" == *=* ]] && return 1
+        # /usr/bin/../../tmp/mintupdate would match the pattern but run /tmp
+        [[ "$token" == *..* ]] && return 1
         [[ "$token" =~ ^/usr/[^[:space:]]*($SAFE_NOPASSWD_TOOLS) ]] || return 1
         found_command=0
     done < <(tr ',:' '\n' <<< "$grants")
@@ -1042,7 +1053,7 @@ check_login_history() {
         # Flag logins from public IPs
         ip=$(echo "$line" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)
         if [[ -n "$ip" ]] && [[ ! "$ip" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|127\.) ]]; then
-            echo -e "  ${YELLOW}⚠️  Login from public IP: $line${NC}"
+            echo -e "  ${YELLOW}⚠️  Login from public IP: $(sanitize "$line")${NC}"
             add_abnormality "Login from public IP detected: $ip"
         else
             echo -e "  $(sanitize "$line")"
