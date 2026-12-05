@@ -68,17 +68,59 @@ The package manager also refreshes its metadata during this check. With an outbo
 <details>
 <summary>📸 Click to view screenshots</summary>
 
-| Section | Screenshot |
-|---------|------------|
-| System overview and memory per program | ![Overview](images/overview.png) |
-| Network | ![Network](images/network.png) |
-| Established connections | ![Connections](images/connections.png) |
-| Listening ports | ![Listening](images/listening.png) |
-| Firewall | ![Firewall](images/firewall.png) |
-| Processes | ![Process](images/process.png) |
-| SSH keys, sudoers and login history | ![History](images/history.png) |
-| Cron jobs and systemd timers | ![Crontab](images/crontab.png) |
-| Vulnerability check and summary | ![CVE check](images/cve.png) |
+<details>
+<summary>System overview and memory per program</summary>
+
+<img src="images/overview.png" alt="Overview">
+</details>
+
+<details>
+<summary>Network</summary>
+
+<img src="images/network.png" alt="Network">
+</details>
+
+<details>
+<summary>Established connections</summary>
+
+<img src="images/connections.png" alt="Connections">
+</details>
+
+<details>
+<summary>Listening ports</summary>
+
+<img src="images/listening.png" alt="Listening">
+</details>
+
+<details>
+<summary>Firewall</summary>
+
+<img src="images/firewall.png" alt="Firewall">
+</details>
+
+<details>
+<summary>Processes</summary>
+
+<img src="images/process.png" alt="Process">
+</details>
+
+<details>
+<summary>SSH keys, sudoers and login history</summary>
+
+<img src="images/history.png" alt="History">
+</details>
+
+<details>
+<summary>Cron jobs and systemd timers</summary>
+
+<img src="images/crontab.png" alt="Crontab">
+</details>
+
+<details>
+<summary>Vulnerability check and summary</summary>
+
+<img src="images/cve.png" alt="CVE check">
+</details>
 
 </details>
 
