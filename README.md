@@ -1,45 +1,67 @@
-# 🔍 System Debug & Security Audit Script
+# sysdebug
 
-A comprehensive system debugging tool with network device discovery, anomaly detection, and security auditing capabilities.
+A single Bash script that audits a Linux machine and tells you what looks wrong: unexpected listeners, open firewalls, planted cron jobs and SSH keys, SUID binaries in odd places, tampered system binaries, programs eating memory, and pending security fixes for CVEs that are being exploited right now.
 
-![Status](https://img.shields.io/badge/status-production_ready-brightgreen)
+It only reads; it doesn't change anything on the system. The vulnerability check (`--cve`) is the only part that downloads anything, and it's off unless you ask for it.
 
-## 🔒 Also Check Out
-[Ultimate System Hardening Script](https://github.com/Kal1010101/ultimate-sys-hardening) - CIS-aligned security hardening
+## Quick start
 
-## ⭐ Support This Project
-If this script helped you, please consider starring this repository!
-It helps others find it and motivates continued development.
+```bash
+git clone https://github.com/Kal1010101/sysdebug.git
+cd sysdebug
 
-**113 sysadmins have already cloned this script in the last 14 days.** Join them!
+sudo ./sysdebug.sh            # full audit
+sudo ./sysdebug.sh --quick    # skip the two full-disk scans (SUID/SGID, world-writable)
+sudo ./sysdebug.sh --cve      # add the vulnerability check (goes online)
+sudo ./sysdebug.sh --no-color # plain text, for logs and pipes
+```
 
-## Features
+Run it as root. Without root it still runs, but it skips the checks that need root and lists them in the summary.
 
-| Category | Checks |
-|----------|--------|
-| **Network** | Active connections, listening ports, ARP cache, DNS config, firewall status |
-| **Security** | SUID binaries, SSH keys, cron jobs, sudoers, world-writable files |
-| **System** | CPU/Memory/Disk usage, top CPU processes, top memory users by program, load average, kernel messages |
-| **Threat Detection** | Suspicious ports, ARP spoofing, hidden files, processes from /tmp |
+## What it checks
+
+| Area | Checks |
+|------|--------|
+| **System** | Load, memory, disk usage, top CPU processes, memory per program, recent kernel messages |
+| **Network** | Listening ports and who owns them, established connections, ARP cache and spoofing, DNS servers, `/etc/hosts` redirects |
+| **Firewall** | Whether anything actually drops incoming traffic, in iptables or nftables (firewalld and ufw included) |
+| **Persistence** | Cron jobs for every user, systemd timers, SSH authorized keys and their `command=` options, hidden executables in home directories |
+| **Privileges** | UID 0 accounts, accounts without a password, sudoers and `sudoers.d` rules, SUID/SGID binaries outside standard paths |
+| **Tampering** | System binaries changed since the last package install, processes running from `/tmp`, `/dev/shm` or a deleted file, world-writable files, hidden files in temp directories |
+| **Logins** | Recent logins, logins from public IPs, failed login count |
+| **Vulnerabilities** (`--cve`) | Pending security updates, cross-checked against CISA's list of actively exploited CVEs; pending kernel reboot |
+
+## Reading the results
+
+Each problem is printed where it's found, as `⚠️ ABNORMALITY DETECTED`, and listed again in the summary at the end.
+
+If some checks couldn't run (no root, a missing tool), the summary starts with a **Scan incomplete** list. A short abnormality list under that warning doesn't mean the machine is clean.
+
+Use the exit status to alert from cron or monitoring:
+
+| Exit | Meaning |
+|------|---------|
+| `0` | No abnormalities |
+| `1` | Abnormalities found |
+| `2` | Unknown option |
+
+Control characters are stripped from text taken from the audited machine (file names, cron lines, process names) before it's printed, so planted escape sequences can't hide a warning.
+
+## The vulnerability check (`--cve`)
+
+Off by default, because it's the only part that goes online.
+
+- Pending security fixes come from your distro's own advisory data: `dnf` on Fedora and RHEL (needs root), `debsecan` on Debian and Ubuntu, `arch-audit` on Arch. Critical and important ones are reported. Package versions are not compared with NVD directly: distros backport fixes without changing version numbers, so that would report CVEs that are already fixed.
+- Pending CVEs are then checked against CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog. Any match gets its own warning. The catalog is downloaded over HTTPS at most once a day and cached in `/var/cache/sysdebug/` (or `~/.cache/sysdebug/` without root). If the download fails, the cached copy is used.
+- It warns when a newer kernel is installed than the one running, since kernel fixes only apply after a reboot.
+
+The package manager also refreshes its metadata during this check. With an outbound firewall such as OpenSnitch, allow `curl` to reach `www.cisa.gov`.
 
 ## Requirements
 
-- **OS:** Linux (Ubuntu, Debian, Fedora, RHEL, Arch). macOS support is partial: it needs bash 4+ from Homebrew, and the process, memory and failed-login checks are skipped there.
-- **Privileges:** Run as root for full results. Without root, checks that can't read what they need are skipped and listed in the summary.
-- **Dependencies:** bash 4+, `awk`, `ss`, `ip`, `arp`, `lsof` (installed by default on most systems); `nft` or `iptables` for the firewall check
-
-## What It Detects
-
-- 🚨 Suspicious listening ports (backdoors, trojans)
-- 🚨 Processes running from /tmp or /dev/shm
-- 🚨 ARP spoofing attempts
-- 🚨 Unauthorized SUID/SGID binaries
-- 🚨 Suspicious cron jobs
-- 🚨 World-writable files
-- 🚨 Hidden executables in home directories
-- 🚨 Passwordless sudo rules
-- 🚨 High CPU/memory usage
-- 🚨 Failed login attempts (brute force)
+- Linux: tested on Fedora; written for Ubuntu, Debian, RHEL and Arch too.
+- macOS: partial. It needs bash 4 or newer (`brew install bash`), and the process, memory and failed-login checks are skipped.
+- Tools: bash 4+, `awk`, `ss`, `ip`, `lsof`; `nft` or `iptables` for the firewall check; `curl` or `wget` for `--cve`. Most distros ship these.
 
 ## Screenshots
 
@@ -48,43 +70,28 @@ It helps others find it and motivates continued development.
 
 | Section | Screenshot |
 |---------|------------|
-| System Overview | ![Overview](images/overview.png) |
-| Network Analysis | ![Network](images/network.png) |
-| Listening Ports | ![Listening](images/listening.png) |
-| Firewall Status | ![Firewall](images/firewall.png) |
-| Process Monitor | ![Process](images/process.png) |
-| Login History | ![History](images/history.png) |
-| Cron Jobs | ![Crontab](images/crontab.png) |
+| System overview | ![Overview](images/overview.png) |
+| Network | ![Network](images/network.png) |
+| Listening ports | ![Listening](images/listening.png) |
+| Firewall | ![Firewall](images/firewall.png) |
+| Processes | ![Process](images/process.png) |
+| Login history | ![History](images/history.png) |
+| Cron jobs | ![Crontab](images/crontab.png) |
 
 </details>
 
-## Quick Start
-```bash
-# Clone the repository
-git clone https://github.com/Kal1010101/sysdebug.git
-cd sysdebug
+## Also from me
 
-# Run as root (required for full access)
-sudo ./sysdebug.sh
+[Ultimate Hardening](https://github.com/Kal1010101/ultimate-sys-hardening): Linux hardening that fixes what it finds, with backup, dry-run and full revert.
 
-# Quick mode (skips the full-disk SUID/SGID and world-writable scans)
-sudo ./sysdebug.sh --quick
+## How this was built
 
-# Plain text output (no colors)
-sudo ./sysdebug.sh --no-color
+This project is written with AI assistance: much of the code and documentation was drafted with an AI coding assistant. I decide what it does, review every change, run it on real machines, and maintain it.
 
-# Also check for vulnerabilities (goes online, see below)
-sudo ./sysdebug.sh --cve
-```
+## Support
 
-### Vulnerability check (`--cve`)
+If sysdebug helped you, a star on the repository helps other people find it. Bug reports are welcome through the issue templates.
 
-Off by default, because it is the only part of the script that uses the network.
+## License
 
-- **Pending security fixes** come from the distro's own advisory data: `dnf` on Fedora/RHEL (needs root), `debsecan` on Debian/Ubuntu, `arch-audit` on Arch. Critical and important ones are reported as abnormalities. Versions are not matched against NVD directly, because distros backport fixes without changing version numbers and that would report CVEs that are already fixed.
-- **Actively exploited CVEs:** the pending CVEs are cross-checked against CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) list. It is downloaded over HTTPS at most once a day and cached in `/var/cache/sysdebug/` (root) or `~/.cache/sysdebug/`; if the download fails, the cached copy is used.
-- **Kernel:** reports when a newer kernel is installed than the one running, since kernel fixes need a reboot.
-
-An outbound firewall (OpenSnitch, for example) may need to allow `curl` to reach `www.cisa.gov`.
-
-Exit status: `0` no abnormalities, `1` abnormalities found, `2` bad option. Use it to alert from cron or monitoring.
+MIT. See [LICENSE](LICENSE).
