@@ -479,6 +479,56 @@ memory_usage() {
     fi
 }
 
+TOP_MEMORY_PROGRAMS=10
+
+# Print "<kB> <program name>" for every process with memory in use.
+# PSS (root, Linux) splits shared pages between the processes using them, so
+# a browser's 40 processes add up to what it really uses. Without root, or on
+# macOS, fall back to RSS, which counts shared libraries in every process.
+process_memory_kb() {
+    if [[ $EUID -eq 0 ]] && [[ -r /proc/self/smaps_rollup ]]; then
+        local rollup pid key value name
+        for rollup in /proc/[0-9]*/smaps_rollup; do
+            value=""
+            # Builtins only: a fork per process would make this slow
+            while read -r key value _; do
+                [[ "$key" == "Pss:" ]] && break
+                value=""
+            done 2>/dev/null < "$rollup"
+            [[ "$value" =~ ^[0-9]+$ ]] && [[ $value -gt 0 ]] || continue
+            pid="${rollup#/proc/}"; pid="${pid%%/*}"
+            read -r name 2>/dev/null < "/proc/$pid/comm" || continue
+            echo "$value $name"
+        done
+    else
+        ps axo rss=,comm= 2>/dev/null
+    fi
+}
+
+top_memory_programs() {
+    print_section "🧠 TOP MEMORY USERS (by program)"
+
+    local measure="RSS - shared memory counted in every process, so totals run high"
+    if [[ $EUID -eq 0 ]] && [[ -r /proc/self/smaps_rollup ]]; then
+        measure="PSS - shared memory split between the processes using it"
+    fi
+    echo -e "${GREEN}Measured as $measure${NC}"
+
+    local size plural
+    while IFS=$'\t' read -r total_kb process_count name; do
+        size=$(awk -v kb="$total_kb" 'BEGIN { if (kb >= 1048576) printf "%9.1f GB", kb / 1048576; else printf "%9.0f MB", kb / 1024 }')
+        plural="es"; [[ $process_count -eq 1 ]] && plural=""
+        echo -e "  $size  $(sanitize "$name") ($process_count process$plural)"
+    done < <(process_memory_kb | awk '
+        $1 > 0 {
+            kb = $1; $1 = ""; name = substr($0, 2)
+            if (name ~ /^\//) sub(/^.*\//, "", name)   # macOS ps gives full paths
+            total[name] += kb; count[name]++
+        }
+        END { for (name in total) printf "%d\t%d\t%s\n", total[name], count[name], name }' \
+        | sort -rn | head -"$TOP_MEMORY_PROGRAMS")
+}
+
 disk_usage() {
     print_section "💿 DISK USAGE"
 
@@ -1124,6 +1174,7 @@ main() {
     system_overview
     load_average
     memory_usage
+    top_memory_programs
     disk_usage
     top_processes
     network_devices
