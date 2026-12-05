@@ -151,7 +151,9 @@ print_section() {
 # planted ESC sequence cannot move the cursor or erase warnings, and
 # backslashes are doubled so echo -e prints them instead of interpreting them.
 sanitize() {
-    local text="${1//[[:cntrl:]]/?}"
+    # Tabs are harmless and common (sudoers, crontabs): keep them as spaces
+    local text="${1//$'\t'/ }"
+    text="${text//[[:cntrl:]]/?}"
     printf '%s' "${text//\\/\\\\}"
 }
 
@@ -395,6 +397,8 @@ dns_config() {
                 echo -e "    ${GREEN}(Public DNS)${NC}"
             elif [[ "$dns_ip" =~ ^(208\.67\.222\.222|208\.67\.220\.220)$ ]]; then
                 echo -e "    ${GREEN}(OpenDNS)${NC}"
+            elif [[ "$dns_ip" =~ ^127\. ]]; then
+                echo -e "    ${GREEN}(Local resolver on this machine)${NC}"
             elif [[ ! "$dns_ip" =~ ^(192\.168\.|10\.|172\.) ]]; then
                 echo -e "    ${YELLOW}(External DNS - verify)${NC}"
             fi
@@ -479,18 +483,26 @@ disk_usage() {
     print_section "💿 DISK USAGE"
 
     if command_exists df; then
+        # btrfs subvolumes (/ and /home) share one device: report it once
+        local -A reported_devices=()
         while read -r line; do
+            device="${line%% *}"
             if [[ $line == *"Filesystem"* ]]; then
                 echo -e "${CYAN}$line${NC}"
             elif [[ $line == *"100%"* ]] || [[ $line == *"9"?"%"* ]]; then
                 echo -e "${RED}$(sanitize "$line")${NC}"
-                add_abnormality "Disk partition nearly full: $line"
+                if [[ -z "${reported_devices[$device]}" ]]; then
+                    add_abnormality "Disk partition nearly full: $line"
+                    reported_devices[$device]=1
+                fi
             elif [[ $line == *"8"?"%"* ]] || [[ $line == *"7"?"%"* ]]; then
                 echo -e "${YELLOW}$(sanitize "$line")${NC}"
             else
                 echo -e "${GREEN}$(sanitize "$line")${NC}"
             fi
-        done < <(df -h 2>/dev/null | grep -E "^(/dev/|Filesystem|/)" | awk '{printf "%-20s %-8s %-8s %-8s %-6s %s\n", $1, $2, $3, $4, $5, $6}')
+        # Snap and similar squashfs images are read-only and always 100% full.
+        # -x is GNU df; BSD/macOS df falls back to listing everything.
+        done < <({ df -h -x squashfs 2>/dev/null || df -h 2>/dev/null; } | grep -E "^(/dev/|Filesystem|/)" | awk '{printf "%-20s %-8s %-8s %-8s %-6s %s\n", $1, $2, $3, $4, $5, $6}')
     fi
 }
 
@@ -616,7 +628,7 @@ check_suid_binaries() {
     while read -r file; do
         dir=$(dirname "$file")
         # Anchor at a path boundary so /optx or /usr/binfoo do not pass
-        if [[ ! "$dir" =~ ^(/usr/bin|/usr/sbin|/bin|/sbin|/usr/lib|/usr/libexec|/usr/local/bin|/usr/local/sbin|/opt)(/|$) ]]; then
+        if [[ ! "$dir" =~ ^(/usr/bin|/usr/sbin|/bin|/sbin|/usr/lib|/usr/lib64|/usr/libexec|/usr/local/bin|/usr/local/sbin|/opt)(/|$) ]]; then
             echo -e "  ${RED}⚠️  Suspicious SUID/SGID: $(sanitize "$file")${NC}"
             add_abnormality "Suspicious SUID/SGID binary outside standard path: $file"
         else
@@ -874,8 +886,10 @@ check_passwd_integrity() {
                     add_abnormality "Passwordless sudo rule: $line"
                 fi
             fi
-            # ALL=(ALL) ALL: skip standard %sudo and %admin groups — these are default on Ubuntu/Mint
-            if [[ "$line" =~ ALL.*ALL.*ALL ]] && [[ ! "$line" =~ ^(root|#|%sudo|%admin) ]]; then
+            # ALL=(ALL) ALL: skip the distros' default admin groups: %sudo and
+            # %admin (Ubuntu/Mint), %wheel (Fedora/RHEL/Arch). Anchored with a
+            # space so a group like %sudoers does not ride along.
+            if [[ "$line" =~ ALL.*ALL.*ALL ]] && [[ ! "$line" =~ ^(root|%sudo|%admin|%wheel)[[:space:]] ]] && [[ ! "$line" =~ ^# ]]; then
                 add_abnormality "Unrestricted sudo ALL rule for non-root: $line"
                 echo -e "  ${RED}⚠️  Unrestricted sudo ALL rule!${NC}"
             fi
@@ -1053,7 +1067,7 @@ check_hidden_files() {
         add_abnormality "Hidden file in temp directory: $file"
         found=1
     done < <(find /tmp /var/tmp /dev/shm -name ".*" -not -name ".." -not -name "." 2>/dev/null \
-        | grep -v "^/tmp/\.X[0-9]*-lock$\|^/tmp/\.X11-unix\|^/tmp/\.XIM-unix\|^/tmp/\.ICE-unix\|^/tmp/\.font-unix")
+        | grep -v "^/tmp/\.X[0-9]*-lock$\|^/tmp/\.X11-unix\|^/tmp/\.XIM-unix\|^/tmp/\.ICE-unix\|^/tmp/\.font-unix\|^/tmp/\.org\.chromium\.Chromium\.[A-Za-z0-9]*$\|^/tmp/\.xfsm-ICE-[A-Z0-9]*$")
 
     echo -e "\n${GREEN}Scanning home directories for unexpected hidden executables:${NC}"
     # Exclude by exact file name or directory only. A substring match on
