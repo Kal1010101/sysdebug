@@ -9,9 +9,23 @@
 #  Usage: sudo ./sysdebug.sh [--no-color] [--quick]
 # =============================================================================
 
+# Associative arrays and mapfile need bash 4+. macOS ships bash 3.2, which
+# would otherwise fail halfway through with a confusing error.
+if [[ -z "${BASH_VERSINFO[0]}" ]] || [[ "${BASH_VERSINFO[0]}" -lt 4 ]]; then
+    echo "sysdebug: needs bash 4 or newer (this is ${BASH_VERSION:-not bash})." >&2
+    echo "On macOS: brew install bash, then run: \"\$(brew --prefix)/bin/bash\" $0" >&2
+    exit 2  # same as EXIT_USAGE, which is not defined yet
+fi
+
+# Exit codes, so cron or monitoring can act on the result
+EXIT_CLEAN=0
+EXIT_ABNORMALITIES=1
+EXIT_USAGE=2
+
 USAGE="Usage: sudo $0 [--no-color] [--quick]
   --no-color  plain text output
-  --quick     skip the full-disk SUID/SGID and world-writable scans"
+  --quick     skip the full-disk SUID/SGID and world-writable scans
+Exit status: $EXIT_CLEAN no abnormalities, $EXIT_ABNORMALITIES abnormalities found, $EXIT_USAGE bad option"
 
 # Options are parsed before the color block so --no-color takes effect there.
 QUICK_MODE=0
@@ -19,8 +33,8 @@ for arg in "$@"; do
     case "$arg" in
         --no-color) NO_COLOR=1 ;;
         --quick) QUICK_MODE=1 ;;
-        -h|--help) echo "$USAGE"; exit 0 ;;
-        *) echo "sysdebug: unknown option '$arg'" >&2; echo "$USAGE" >&2; exit 2 ;;
+        -h|--help) echo "$USAGE"; exit "$EXIT_CLEAN" ;;
+        *) echo "sysdebug: unknown option '$arg'" >&2; echo "$USAGE" >&2; exit "$EXIT_USAGE" ;;
     esac
 done
 
@@ -48,6 +62,16 @@ INCOMPLETE_REASONS=()
 
 # Configurable thresholds (override via environment if needed)
 SSH_KEY_WARNING_THRESHOLD=${SSH_KEY_WARNING_THRESHOLD:-3}
+
+CPU_WARNING_PERCENT=50
+MEMORY_CRITICAL_PERCENT=90
+MEMORY_WARNING_PERCENT=75
+
+# Succeed when decimal number $1 is greater than $2. awk instead of bc,
+# which minimal installs (Fedora, containers) often lack.
+is_greater() {
+    awk -v left="$1" -v right="$2" 'BEGIN { exit !(left > right) }'
+}
 
 # Function to check if command exists
 command_exists() {
@@ -148,11 +172,11 @@ network_connections() {
     # Active Internet connections
     if command_exists ss; then
         echo -e "${GREEN}Established Connections:${NC}"
-        while read line; do
+        while read -r line; do
             echo -e "  $(sanitize "$line")"
             # Check for connections to public internet
             if [[ $line =~ [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+: ]]; then
-                ip=$(echo $line | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | tail -1)
+                ip=$(echo "$line" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | tail -1)
                 if [[ ! $ip =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|127\.) ]]; then
                     echo -e "    ${YELLOW}(Public internet connection)${NC}"
                 fi
@@ -160,7 +184,7 @@ network_connections() {
         done < <(ss -tunap 2>/dev/null | grep ESTAB | head -20)
 
         echo -e "\n${GREEN}Listening Ports:${NC}"
-        while read line; do
+        while read -r line; do
             # Column 4 is the local address; the port follows its last colon,
             # which also holds for IPv6 like [2001:db8::1]:443
             local_address=$(echo "$line" | awk '{print $4}')
@@ -180,7 +204,7 @@ network_connections() {
                     add_abnormality "Port $port is normally ${LEGIT_PORTS[$port]} but is held by '$listener'"
                 fi
             # Check truly suspicious ports list
-            elif [[ " ${truly_suspicious[@]} " =~ " ${port} " ]]; then
+            elif [[ -n "$port" ]] && [[ " ${truly_suspicious[*]} " == *" $port "* ]]; then
                 add_abnormality "Suspicious port $port listening (possible backdoor/trojan)"
             # Check for high ports (above 49152 - dynamic/private ports)
             elif [[ -n "$port" ]] && [[ "$port" -gt 49152 ]]; then
@@ -216,13 +240,13 @@ network_devices() {
     echo -e "${GREEN}Local IP Addresses:${NC}"
     if [[ "$OS_TYPE" == "Darwin" ]]; then
         if command_exists ifconfig; then
-            ifconfig | grep -E 'inet.[0-9]' | grep -v '127.0.0.1' | awk '{print $2}' | while read ip; do
+            ifconfig | grep -E 'inet.[0-9]' | grep -v '127.0.0.1' | awk '{print $2}' | while read -r ip; do
                 echo "  • $ip"
             done
         fi
     else
         if command_exists ip; then
-            ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | grep -v '127.0.0.1' | while read ip; do
+            ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | grep -v '127.0.0.1' | while read -r ip; do
                 if [[ $ip =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.) ]]; then
                     echo -e "  • $ip ${GREEN}(Private IP)${NC}"
                 else
@@ -230,7 +254,7 @@ network_devices() {
                 fi
             done
         elif command_exists ifconfig; then
-            ifconfig | grep -E 'inet.[0-9]' | grep -v '127.0.0.1' | awk '{print $2}' | while read ip; do
+            ifconfig | grep -E 'inet.[0-9]' | grep -v '127.0.0.1' | awk '{print $2}' | while read -r ip; do
                 echo "  • $ip"
             done
         fi
@@ -239,7 +263,7 @@ network_devices() {
     # Network Interfaces
     echo -e "\n${GREEN}Network Interfaces:${NC}"
     if command_exists ip; then
-        while read iface_line; do
+        while read -r iface_line; do
             iface_name=$(echo "$iface_line" | awk -F': ' '{print $2}' | awk '{print $1}')
             echo -e "  • $(sanitize "$iface_name")"
             if ip link show "$iface_name" 2>/dev/null | grep -q "PROMISC"; then
@@ -253,7 +277,7 @@ network_devices() {
     # ARP Cache (Connected Devices)
     echo -e "\n${GREEN}Connected Devices (ARP Cache):${NC}"
     if command_exists arp; then
-        while read line; do
+        while read -r line; do
             # arp -a prints reverse-DNS names, which whoever runs the DNS server controls
             if [[ $line =~ "incomplete" ]]; then
                 echo -e "  ${YELLOW}$(sanitize "$line") (Incomplete - possible scan)${NC}"
@@ -262,13 +286,15 @@ network_devices() {
             fi
         done < <(arp -a 2>/dev/null | head -15)
     elif [ -f /proc/net/arp ]; then
-        while read line; do
+        while read -r line; do
             ip=$(echo "$line" | awk '{print $1}')
             hw=$(echo "$line" | awk '{print $4}')
+            # Incomplete entries are routine (a device went offline), so note only
             if [[ "$hw" == "00:00:00:00:00:00" ]]; then
-                add_abnormality "Incomplete ARP entry for $ip (possible network scan)"
+                echo -e "  ${YELLOW}$ip - incomplete${NC}"
+            else
+                echo "  $ip - $hw"
             fi
-            echo "  $ip - $hw"
         done < <(tail -n +2 /proc/net/arp | head -10)
     fi
 
@@ -362,9 +388,9 @@ dns_config() {
 
     if [ -f /etc/resolv.conf ]; then
         echo -e "${GREEN}DNS Servers:${NC}"
-        grep "nameserver" /etc/resolv.conf | while read line; do
+        grep "nameserver" /etc/resolv.conf | while read -r line; do
             echo -e "  $(sanitize "$line")"
-            dns_ip=$(echo $line | awk '{print $2}')
+            dns_ip=$(echo "$line" | awk '{print $2}')
             if [[ "$dns_ip" =~ ^(8\.8\.8\.8|8\.8\.4\.4|1\.1\.1\.1|9\.9\.9\.9)$ ]]; then
                 echo -e "    ${GREEN}(Public DNS)${NC}"
             elif [[ "$dns_ip" =~ ^(208\.67\.222\.222|208\.67\.220\.220)$ ]]; then
@@ -380,7 +406,7 @@ dns_config() {
     fi
 
     if [ -f /etc/hosts ]; then
-        suspicious_hosts=$(grep -E "127\.0\.0\.1.*(facebook|google|youtube|twitter|bank|paypal)" /etc/hosts | wc -l)
+        suspicious_hosts=$(grep -cE "127\.0\.0\.1.*(facebook|google|youtube|twitter|bank|paypal)" /etc/hosts)
         if [[ $suspicious_hosts -gt 0 ]]; then
             add_abnormality "Hosts file contains redirections for common sites (possible malware)"
         fi
@@ -421,16 +447,16 @@ memory_usage() {
     print_section "💾 MEMORY USAGE"
 
     if command_exists free; then
-        while read line; do
+        while read -r line; do
             if [[ $line == *"Mem:"* ]]; then
                 used=$(echo "$line" | awk '{print $3}')
                 total=$(echo "$line" | awk '{print $2}')
-                if command_exists bc && [[ -n "$used" ]] && [[ -n "$total" ]] && [[ "$total" != "0" ]]; then
-                    usage_percent=$(echo "scale=2; $used / $total * 100" | bc 2>/dev/null)
-                    if (( $(echo "$usage_percent > 90" | bc -l 2>/dev/null) )); then
+                if [[ "$used" =~ ^[0-9]+$ ]] && [[ "$total" =~ ^[0-9]+$ ]] && [[ "$total" != "0" ]]; then
+                    usage_percent=$(awk -v used="$used" -v total="$total" 'BEGIN { printf "%.2f", used / total * 100 }')
+                    if is_greater "$usage_percent" "$MEMORY_CRITICAL_PERCENT"; then
                         echo -e "${RED}$line (${usage_percent}% used)${NC}"
                         add_abnormality "Memory usage critical: ${usage_percent}%"
-                    elif (( $(echo "$usage_percent > 75" | bc -l 2>/dev/null) )); then
+                    elif is_greater "$usage_percent" "$MEMORY_WARNING_PERCENT"; then
                         echo -e "${YELLOW}$line (${usage_percent}% used)${NC}"
                     else
                         echo -e "${GREEN}$line (${usage_percent}% used)${NC}"
@@ -443,6 +469,9 @@ memory_usage() {
             fi
         done < <(free -m | awk 'NR==1{printf "%-10s %-8s %-8s %-8s %-8s %-8s\n", $1, $2, $3, $4, $5, $6}
                        NR==2{printf "%-10s %-8s %-8s %-8s %-8s %-8s\n", $1, $2, $3, $4, $5, $6}')
+    else
+        echo -e "  ${YELLOW}Skipped: needs free (Linux only)${NC}"
+        INCOMPLETE_REASONS+=("Memory check skipped (no free command)")
     fi
 }
 
@@ -450,7 +479,7 @@ disk_usage() {
     print_section "💿 DISK USAGE"
 
     if command_exists df; then
-        while read line; do
+        while read -r line; do
             if [[ $line == *"Filesystem"* ]]; then
                 echo -e "${CYAN}$line${NC}"
             elif [[ $line == *"100%"* ]] || [[ $line == *"9"?"%"* ]]; then
@@ -470,30 +499,32 @@ top_processes() {
 
     if command_exists ps; then
         if [[ "$OS_TYPE" == "Darwin" ]] || [[ "$OS_TYPE" == "FreeBSD" ]]; then
-            while read line; do
+            while read -r line; do
                 pid=$(echo "$line" | awk '{print $2}')
                 cpu=$(echo "$line" | awk '{print $3}')
                 cmd=$(echo "$line" | awk '{print $11}')
                 echo -e "$(sanitize "$line")"
 
-                if command_exists bc && [[ $cpu =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( $(echo "$cpu > 50" | bc -l 2>/dev/null) )); then
-                    # Exclude ps itself and the debug script — they spike briefly during collection
-                    if [[ "$cmd" != "ps" ]] && [[ "$cmd" != "bash" ]]; then
-                        add_abnormality "Process $pid ($cmd) using >50% CPU"
+                if [[ $cpu =~ ^[0-9]+(\.[0-9]+)?$ ]] && is_greater "$cpu" "$CPU_WARNING_PERCENT"; then
+                    # Exclude ps and this script by PID/name only; skipping every
+                    # "bash" also hid busy shell scripts such as miners
+                    if [[ "${cmd##*/}" != "ps" ]] && [[ "$pid" != "$$" ]]; then
+                        add_abnormality "Process $pid ($cmd) using >${CPU_WARNING_PERCENT}% CPU"
                     fi
                 fi
             done < <(ps auxr | head -11 | tail -10)
         else
-            while read line; do
+            while read -r line; do
                 pid=$(echo "$line" | awk '{print $2}')
                 cpu=$(echo "$line" | awk '{print $3}')
                 cmd=$(echo "$line" | awk '{print $11}')
                 echo -e "$(sanitize "$line")"
 
-                if command_exists bc && [[ $cpu =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( $(echo "$cpu > 50" | bc -l 2>/dev/null) )); then
-                    # Exclude ps itself and the debug script — they spike briefly during collection
-                    if [[ "$cmd" != "ps" ]] && [[ "$cmd" != "bash" ]]; then
-                        add_abnormality "Process $pid ($cmd) using >50% CPU"
+                if [[ $cpu =~ ^[0-9]+(\.[0-9]+)?$ ]] && is_greater "$cpu" "$CPU_WARNING_PERCENT"; then
+                    # Exclude ps and this script by PID/name only; skipping every
+                    # "bash" also hid busy shell scripts such as miners
+                    if [[ "${cmd##*/}" != "ps" ]] && [[ "$pid" != "$$" ]]; then
+                        add_abnormality "Process $pid ($cmd) using >${CPU_WARNING_PERCENT}% CPU"
                     fi
                 fi
             done < <(ps aux --sort=-%cpu 2>/dev/null | head -11 | tail -10)
@@ -505,7 +536,8 @@ load_average() {
     print_section "📈 LOAD AVERAGE"
 
     if command_exists uptime; then
-        load=$(uptime | awk -F'load average:' '{print $2}' | xargs)
+        # Linux says "load average:", macOS "load averages:"
+        load=$(uptime | awk -F'load averages?:' '{print $2}' | xargs)
 
         if [[ "$OS_TYPE" == "Darwin" ]]; then
             cores=$(sysctl -n hw.ncpu 2>/dev/null)
@@ -518,12 +550,13 @@ load_average() {
         printf "${GREEN}Load Average (1,5,15 min):${NC} %s\n" "$load"
         printf "${GREEN}CPU Cores:${NC} %s\n" "$cores"
 
-        if [[ "$cores" != "N/A" ]] && [[ "$cores" =~ ^[0-9]+$ ]] && command_exists bc; then
-            load1=$(echo $load | awk -F', ' '{print $1}' | sed 's/ //g')
-            if (( $(echo "$load1 > $cores * 1.5" | bc -l 2>/dev/null) )); then
+        if [[ "$cores" =~ ^[0-9]+$ ]]; then
+            # First value; Linux separates with ", ", macOS with spaces
+            load1=$(awk -F'[, ]+' '{print $1}' <<< "$load")
+            if is_greater "$load1" "$(awk -v cores="$cores" 'BEGIN { print cores * 1.5 }')"; then
                 echo -e "${RED}⚠️  CRITICAL: High system load detected!${NC}"
                 add_abnormality "System load critically high: $load1 (cores: $cores)"
-            elif (( $(echo "$load1 > $cores" | bc -l 2>/dev/null) )); then
+            elif is_greater "$load1" "$cores"; then
                 echo -e "${YELLOW}⚠️  Warning: Moderate system load detected${NC}"
             fi
         fi
@@ -534,14 +567,26 @@ kernel_messages() {
     print_section "📌 KERNEL MESSAGES (last 10)"
 
     if command_exists dmesg; then
-        while read line; do
+        local kernel_log error_lines=0
+        kernel_log=$(dmesg -T 2>/dev/null | tail -10)
+        # kernel.dmesg_restrict hides the log from non-root users
+        if [[ -z "$kernel_log" ]]; then
+            echo -e "  ${YELLOW}Skipped: kernel log not readable${NC}"
+            INCOMPLETE_REASONS+=("Kernel message check skipped (dmesg not readable)")
+            return
+        fi
+        while read -r line; do
             if [[ $line == *"error"* ]] || [[ $line == *"fail"* ]] || [[ $line == *"Error"* ]]; then
                 echo -e "${RED}$(sanitize "$line")${NC}"
-                add_abnormality "Error in kernel messages: $line"
+                error_lines=$((error_lines + 1))
             else
                 echo -e "${WHITE}$(sanitize "$line")${NC}"
             fi
-        done < <(dmesg -T 2>/dev/null | tail -10)
+        done <<< "$kernel_log"
+        # One summary entry: each line on its own flooded the abnormality list
+        if [[ $error_lines -gt 0 ]]; then
+            add_abnormality "$error_lines error/failure line(s) in the last 10 kernel messages (shown in red above)"
+        fi
     fi
 }
 
@@ -549,7 +594,7 @@ wifi_networks() {
     if command_exists iwconfig; then
         print_section "📡 WIFI INFORMATION"
 
-        iwconfig 2>/dev/null | grep -E "ESSID|Mode|Frequency|Quality" | while read line; do
+        iwconfig 2>/dev/null | grep -E "ESSID|Mode|Frequency|Quality" | while read -r line; do
             echo -e "  $(sanitize "$line")"
         done
     fi
@@ -568,7 +613,6 @@ check_suid_binaries() {
     local scan_roots
     mapfile -t scan_roots < <(local_mount_points)
     # Exclude: /timeshift/ (backup snapshots of live system), /opt (browser sandboxes like chrome-sandbox are legitimate)
-    local suspicious_paths=()
     while read -r file; do
         dir=$(dirname "$file")
         # Anchor at a path boundary so /optx or /usr/binfoo do not pass
@@ -578,7 +622,7 @@ check_suid_binaries() {
         else
             echo -e "  ${GREEN}✓ $(sanitize "$file")${NC}"
         fi
-    done < <(find "${scan_roots[@]}" -xdev -perm /6000 -type f 2>/dev/null | grep -v "^/timeshift/\|^/var/lib/containerd/\|^/var/lib/docker/\|^/var/lib/snapd/\|^/usr/share/code/\|/\.local/share/containers/storage/")
+    done < <(find "${scan_roots[@]}" -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null | grep -v "^/timeshift/\|^/var/lib/containerd/\|^/var/lib/docker/\|^/var/lib/snapd/\|^/usr/share/code/\|/\.local/share/containers/storage/")
 }
 
 # Commands that download and run code, open reverse shells or run from temp
@@ -645,6 +689,13 @@ check_crontabs() {
 check_tmp_processes() {
     print_section "👻 PROCESSES RUNNING FROM SUSPICIOUS LOCATIONS"
 
+    # Reads /proc/<pid>/exe, which only Linux has
+    if [[ ! -d /proc/1 ]]; then
+        echo -e "  ${YELLOW}Skipped: needs /proc (Linux only)${NC}"
+        INCOMPLETE_REASONS+=("Process location check skipped (no /proc)")
+        return
+    fi
+
     echo -e "${GREEN}Checking process binary locations...${NC}"
     found=0
     while read -r procpath; do
@@ -653,7 +704,14 @@ check_tmp_processes() {
             pid=$(echo "$procpath" | grep -oE '[0-9]+')
             cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | head -c 80)
 
-            if [[ "$target" =~ ^(/tmp|/dev/shm|/var/tmp) ]] || [[ "$target" == *"(deleted)"* ]]; then
+            # "(deleted)" with a file back at the same path is a binary replaced
+            # by a package update: routine, the process just needs a restart.
+            # memfd and temp-dir binaries, or a path now gone, stay suspicious.
+            original_path="${target% (deleted)}"
+            if [[ "$target" == *" (deleted)" ]] && [[ "$original_path" == /* ]] \
+                && [[ ! "$original_path" =~ ^(/tmp|/dev/shm|/var/tmp) ]] && [[ -e "$original_path" ]]; then
+                echo -e "  ${YELLOW}PID $pid runs an old copy of $(sanitize "$original_path") (updated on disk; restart it)${NC}"
+            elif [[ "$target" =~ ^(/tmp|/dev/shm|/var/tmp) ]] || [[ "$target" == *"(deleted)"* ]]; then
                 echo -e "  ${RED}⚠️  PID $pid binary: $(sanitize "$target")${NC}"
                 echo -e "     CMD: $(sanitize "$cmdline")"
                 add_abnormality "Process PID $pid running from suspicious location: $target"
@@ -668,7 +726,7 @@ check_tmp_processes() {
         echo -e "  ${RED}⚠️  Executable in /dev/shm: $(sanitize "$f")${NC}"
         add_abnormality "Executable found in /dev/shm: $f"
         found=1
-    done < <(find /dev/shm /run/shm 2>/dev/null -type f -executable)
+    done < <(find /dev/shm /run/shm -type f \( -perm -100 -o -perm -010 -o -perm -001 \) 2>/dev/null)
 
     if [[ $found -eq 0 ]]; then
         echo -e "  ${GREEN}✓ No suspicious processes found${NC}"
@@ -754,6 +812,7 @@ sudo_rule_is_whitelisted() {
     [[ "$rule" == *=* ]] || return 1
     local grants token found_command=1
     # Drop run-as specs like (ALL:ALL) so their colon is not read as a separator
+    # shellcheck disable=SC2001  # removes every (...) group; ${//} can't match lazily
     grants=$(sed 's/([^)]*)//g' <<< "${rule#*=}")
     while read -r token; do
         [[ -z "$token" ]] && continue
@@ -934,6 +993,9 @@ check_login_history() {
     if [[ $EUID -ne 0 ]]; then
         echo -e "  ${YELLOW}Skipped: failed logins need root to read${NC}"
         INCOMPLETE_REASONS+=("Failed-login check skipped (not root)")
+    elif ! command_exists lastb; then
+        echo -e "  ${YELLOW}Skipped: lastb not available${NC}"
+        INCOMPLETE_REASONS+=("Failed-login check skipped (no lastb)")
     elif [[ "$fail_count" -gt 10 ]]; then
         echo -e "  ${RED}⚠️  High number of failed logins: $fail_count (possible brute force)${NC}"
         add_abnormality "High failed login count: $fail_count attempts"
@@ -990,7 +1052,7 @@ check_hidden_files() {
         echo -e "  ${RED}⚠️  Hidden file: $(sanitize "$file")${NC}"
         add_abnormality "Hidden file in temp directory: $file"
         found=1
-    done < <(find /tmp /var/tmp /dev/shm 2>/dev/null -name ".*" -not -name ".." -not -name "." \
+    done < <(find /tmp /var/tmp /dev/shm -name ".*" -not -name ".." -not -name "." 2>/dev/null \
         | grep -v "^/tmp/\.X[0-9]*-lock$\|^/tmp/\.X11-unix\|^/tmp/\.XIM-unix\|^/tmp/\.ICE-unix\|^/tmp/\.font-unix")
 
     echo -e "\n${GREEN}Scanning home directories for unexpected hidden executables:${NC}"
@@ -1001,7 +1063,7 @@ check_hidden_files() {
         echo -e "  ${YELLOW}⚠️  Hidden executable: $(sanitize "$file")${NC}"
         add_abnormality "Hidden executable in home directory: $file"
         found=1
-    done < <(find /home /root -maxdepth 4 -name ".*" -type f -executable \
+    done < <(find /home /root -maxdepth 4 -name ".*" -type f \( -perm -100 -o -perm -010 -o -perm -001 \) \
         -not -name .bashrc -not -name .bash_profile -not -name .profile -not -name .bash_logout \
         -not -path '*/.ssh/*' -not -path '*/.gnupg/*' 2>/dev/null)
 
@@ -1070,7 +1132,10 @@ main() {
 
     echo -e "\n${BOLD}${CYAN}════════════════════════════════════════════════════════════${NC}"
     echo -e "${BOLD}${GREEN}✅ Debug scan complete - $(date)${NC}\n"
+
+    [[ $TOTAL_ABNORMALITIES -eq 0 ]] && return "$EXIT_CLEAN"
+    return "$EXIT_ABNORMALITIES"
 }
 
-# Run main function
+# Run main function; its status is the script's exit status
 main "$@"

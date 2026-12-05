@@ -24,9 +24,9 @@ It helps others find it and motivates continued development.
 
 ## Requirements
 
-- **OS:** Linux (Ubuntu, Debian, RHEL, Arch) or macOS
-- **Privileges:** Root/sudo recommended for full access
-- **Dependencies:** `ss`, `ip`, `arp`, `lsof` (installed by default on most systems)
+- **OS:** Linux (Ubuntu, Debian, Fedora, RHEL, Arch). macOS support is partial: it needs bash 4+ from Homebrew, and the process, memory and failed-login checks are skipped there.
+- **Privileges:** Run as root for full results. Without root, checks that can't read what they need are skipped and listed in the summary.
+- **Dependencies:** bash 4+, `awk`, `ss`, `ip`, `arp`, `lsof` (installed by default on most systems); `nft` or `iptables` for the firewall check
 
 ## What It Detects
 
@@ -72,4 +72,6 @@ sudo ./sysdebug.sh --quick
 
 # Plain text output (no colors)
 sudo ./sysdebug.sh --no-color
-'''
+```
+
+Exit status: `0` no abnormalities, `1` abnormalities found, `2` bad option. Use it to alert from cron or monitoring.
