@@ -877,12 +877,17 @@ check_ssh_keys() {
 
 # Linux Mint / KDE system tools that ship with NOPASSWD sudo rules.
 SAFE_NOPASSWD_TOOLS='mintdrivers|mintupdate|mint-refresh-cache|dpkg_lock_check|kdesu_stub'
+# Directories those tools live in: /usr/bin, /usr/sbin, anywhere under
+# /usr/lib/linuxmint, and KDE's libexec (/usr/lib/x86_64-linux-gnu/libexec/kf5).
+# Other /usr paths such as /usr/local/bin or /usr/tmp (often a link to the
+# world-writable /var/tmp) are not where the distro puts them.
+SAFE_NOPASSWD_DIRS='^/usr/(s?bin|lib/linuxmint(/[^/]+)*|lib/[^/]+/libexec/kf[0-9]+)/[^/]+$'
 SUDO_TAG_REGEX='^(NO)?(PASSWD|SETENV|EXEC|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT)$'
 
 # True only when every command a sudoers rule grants is a known system tool
-# under /usr. Matching anywhere in the line let a trailing comment or one
-# extra command ("NOPASSWD: ALL # mintupdate") pass as safe. Rules with
-# several host specs, Cmnd_Aliases or ALL are never whitelisted.
+# in one of SAFE_NOPASSWD_DIRS. Matching anywhere in the line let a trailing
+# comment or one extra command ("NOPASSWD: ALL # mintupdate") pass as safe.
+# Rules with several host specs, Cmnd_Aliases or ALL are never whitelisted.
 sudo_rule_is_whitelisted() {
     local rule="${1%%#*}"
     [[ "$rule" == *=* ]] || return 1
@@ -899,7 +904,7 @@ sudo_rule_is_whitelisted() {
         # A wildcard grants more than the one tool
         [[ "$token" == *[\*\?\[\\]* ]] && return 1
         command_path="${token%%[[:space:]]*}"
-        [[ "$command_path" == /usr/* ]] || return 1
+        [[ "$command_path" =~ $SAFE_NOPASSWD_DIRS ]] || return 1
         # Match the file name exactly: /usr/bin/mintupdate-foo and
         # /usr/lib/mintupdate/anything are not the tool, and a trailing / (a
         # whole directory) leaves an empty name
