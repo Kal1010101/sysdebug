@@ -9,6 +9,21 @@
 #  Usage: sudo ./sysdebug.sh [--no-color] [--quick]
 # =============================================================================
 
+USAGE="Usage: sudo $0 [--no-color] [--quick]
+  --no-color  plain text output
+  --quick     skip the full-disk SUID/SGID and world-writable scans"
+
+# Options are parsed before the color block so --no-color takes effect there.
+QUICK_MODE=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-color) NO_COLOR=1 ;;
+        --quick) QUICK_MODE=1 ;;
+        -h|--help) echo "$USAGE"; exit 0 ;;
+        *) echo "sysdebug: unknown option '$arg'" >&2; echo "$USAGE" >&2; exit 2 ;;
+    esac
+done
+
 # Color definitions
 if [[ -t 1 ]] && [[ -z "$NO_COLOR" ]]; then
     RED='\033[0;31m'
@@ -27,6 +42,9 @@ fi
 # Abnormality counters
 TOTAL_ABNORMALITIES=0
 ABNORMALITIES=()
+# Checks that could not run fully; listed in the summary so a short
+# abnormality list is not mistaken for a clean bill of health.
+INCOMPLETE_REASONS=()
 
 # Configurable thresholds (override via environment if needed)
 SSH_KEY_WARNING_THRESHOLD=${SSH_KEY_WARNING_THRESHOLD:-3}
@@ -34,6 +52,21 @@ SSH_KEY_WARNING_THRESHOLD=${SSH_KEY_WARNING_THRESHOLD:-3}
 # Function to check if command exists
 command_exists() {
     command -v "$1" >/dev/null 2>&1
+}
+
+# Print the mount points of local disk and tmpfs filesystems, one per line.
+# `find / -xdev` alone skips /home, /var or /tmp whenever they are separate
+# filesystems or btrfs subvolumes, which is where planted files usually land.
+# Snapshot mounts are left out: they hold old copies of the same files.
+local_mount_points() {
+    if ! command_exists findmnt; then
+        echo /
+        return
+    fi
+    # -r escapes odd characters as \xNN; printf %b turns them back
+    findmnt -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,f2fs,zfs,jfs,tmpfs \
+        | grep -v '/\.snapshots\|timeshift' \
+        | while read -r mount_point; do printf '%b\n' "$mount_point"; done
 }
 
 # Get OS type
@@ -58,6 +91,26 @@ declare -A LEGIT_PORTS=(
     ["2222"]="ssh-alt"
 )
 
+# Process names allowed to hold each whitelisted port (regex). A port number
+# alone proves nothing: 4444 is also Metasploit's default listener.
+declare -A LEGIT_PORT_PROCESSES=(
+    ["6668"]="i2pd|java"
+    ["6667"]="i2pd|java"
+    ["6669"]="i2pd|java"
+    ["4444"]="i2pd|java"
+    ["4445"]="i2pd|java"
+    ["4447"]="i2pd|java"
+    ["7070"]="i2pd"
+    ["7656"]="i2pd|java"
+    ["7654"]="i2pd|java"
+    ["7657"]="java|i2prouter"
+    ["9050"]="tor"
+    ["9051"]="tor"
+    ["9150"]="tor|firefox.*"
+    ["8118"]="privoxy"
+    ["2222"]="sshd"
+)
+
 print_header() {
     echo -e "\n${BOLD}${CYAN}╔════════════════════════════════════════════════════════════╗${NC}"
     echo -e "${BOLD}${CYAN}║  🔍 SYSTEM DEBUG - $(date)  ║${NC}"
@@ -69,10 +122,21 @@ print_section() {
     echo -e "${BLUE}──────────────────────────────────────────────────────────────${NC}"
 }
 
+# Make text from the audited system (file names, cron lines, process names,
+# log lines) safe to pass to `echo -e`. Control characters become '?' so a
+# planted ESC sequence cannot move the cursor or erase warnings, and
+# backslashes are doubled so echo -e prints them instead of interpreting them.
+sanitize() {
+    local text="${1//[[:cntrl:]]/?}"
+    printf '%s' "${text//\\/\\\\}"
+}
+
 add_abnormality() {
+    local message
+    message=$(sanitize "$1")
     TOTAL_ABNORMALITIES=$((TOTAL_ABNORMALITIES + 1))
-    ABNORMALITIES+=("$1")
-    echo -e "${RED}⚠️  ABNORMALITY DETECTED: $1${NC}"
+    ABNORMALITIES+=("$message")
+    echo -e "${RED}⚠️  ABNORMALITY DETECTED: $message${NC}"
 }
 
 network_connections() {
@@ -85,7 +149,7 @@ network_connections() {
     if command_exists ss; then
         echo -e "${GREEN}Established Connections:${NC}"
         while read line; do
-            echo "  $line"
+            echo -e "  $(sanitize "$line")"
             # Check for connections to public internet
             if [[ $line =~ [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+: ]]; then
                 ip=$(echo $line | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | tail -1)
@@ -98,11 +162,19 @@ network_connections() {
         echo -e "\n${GREEN}Listening Ports:${NC}"
         while read line; do
             port=$(echo "$line" | grep -oE ':[0-9]+' | head -1 | cut -d':' -f2)
-            echo "  $line"
+            # ss -p shows the owner as users:(("name",pid=..)); empty when not root
+            listener=$(echo "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
+            echo -e "  $(sanitize "$line")"
 
-            # Check if it's a known legitimate port
+            # Known port: legitimate only if the expected program holds it
             if [[ -n "$port" ]] && [[ -n "${LEGIT_PORTS[$port]}" ]]; then
-                echo -e "    ${GREEN}✓ Legitimate ${LEGIT_PORTS[$port]} port${NC}"
+                if [[ -z "$listener" ]]; then
+                    echo -e "    ${YELLOW}(Usually ${LEGIT_PORTS[$port]} - owning process not visible, run as root to verify)${NC}"
+                elif [[ "$listener" =~ ^(${LEGIT_PORT_PROCESSES[$port]})$ ]]; then
+                    echo -e "    ${GREEN}✓ Legitimate ${LEGIT_PORTS[$port]} port${NC}"
+                else
+                    add_abnormality "Port $port is normally ${LEGIT_PORTS[$port]} but is held by '$listener'"
+                fi
             # Check truly suspicious ports list
             elif [[ " ${truly_suspicious[@]} " =~ " ${port} " ]]; then
                 add_abnormality "Suspicious port $port listening (possible backdoor/trojan)"
@@ -111,7 +183,7 @@ network_connections() {
                 if command_exists lsof; then
                     proc_name=$(lsof -i :"$port" -sTCP:LISTEN -Fc 2>/dev/null | head -1 | cut -c2-)
                     if [[ -n "$proc_name" ]]; then
-                        echo -e "    ${YELLOW}(High port - used by: $proc_name)${NC}"
+                        echo -e "    ${YELLOW}(High port - used by: $(sanitize "$proc_name"))${NC}"
                     else
                         echo -e "    ${YELLOW}(High port number - verify service)${NC}"
                     fi
@@ -122,10 +194,14 @@ network_connections() {
         done < <(ss -tlnp 2>/dev/null | grep LISTEN)
     elif command_exists netstat; then
         echo -e "${GREEN}Established Connections:${NC}"
-        netstat -tunap 2>/dev/null | grep ESTABLISHED | head -20
+        while read -r line; do
+            echo -e "  $(sanitize "$line")"
+        done < <(netstat -tunap 2>/dev/null | grep ESTABLISHED | head -20)
 
         echo -e "\n${GREEN}Listening Ports:${NC}"
-        netstat -tlnp 2>/dev/null | grep LISTEN | head -20
+        while read -r line; do
+            echo -e "  $(sanitize "$line")"
+        done < <(netstat -tlnp 2>/dev/null | grep LISTEN | head -20)
     fi
 }
 
@@ -161,7 +237,7 @@ network_devices() {
     if command_exists ip; then
         while read iface_line; do
             iface_name=$(echo "$iface_line" | awk -F': ' '{print $2}' | awk '{print $1}')
-            echo "  • $iface_name"
+            echo -e "  • $(sanitize "$iface_name")"
             if ip link show "$iface_name" 2>/dev/null | grep -q "PROMISC"; then
                 add_abnormality "Interface $iface_name is in PROMISCUOUS mode (possible packet sniffing)"
             fi
@@ -174,10 +250,11 @@ network_devices() {
     echo -e "\n${GREEN}Connected Devices (ARP Cache):${NC}"
     if command_exists arp; then
         while read line; do
+            # arp -a prints reverse-DNS names, which whoever runs the DNS server controls
             if [[ $line =~ "incomplete" ]]; then
-                echo -e "  ${YELLOW}$line (Incomplete - possible scan)${NC}"
+                echo -e "  ${YELLOW}$(sanitize "$line") (Incomplete - possible scan)${NC}"
             else
-                echo "  $line"
+                echo -e "  $(sanitize "$line")"
             fi
         done < <(arp -a 2>/dev/null | head -15)
     elif [ -f /proc/net/arp ]; then
@@ -235,7 +312,7 @@ dns_config() {
     if [ -f /etc/resolv.conf ]; then
         echo -e "${GREEN}DNS Servers:${NC}"
         grep "nameserver" /etc/resolv.conf | while read line; do
-            echo "  $line"
+            echo -e "  $(sanitize "$line")"
             dns_ip=$(echo $line | awk '{print $2}')
             if [[ "$dns_ip" =~ ^(8\.8\.8\.8|8\.8\.4\.4|1\.1\.1\.1|9\.9\.9\.9)$ ]]; then
                 echo -e "    ${GREEN}(Public DNS)${NC}"
@@ -326,12 +403,12 @@ disk_usage() {
             if [[ $line == *"Filesystem"* ]]; then
                 echo -e "${CYAN}$line${NC}"
             elif [[ $line == *"100%"* ]] || [[ $line == *"9"?"%"* ]]; then
-                echo -e "${RED}$line${NC}"
+                echo -e "${RED}$(sanitize "$line")${NC}"
                 add_abnormality "Disk partition nearly full: $line"
             elif [[ $line == *"8"?"%"* ]] || [[ $line == *"7"?"%"* ]]; then
-                echo -e "${YELLOW}$line${NC}"
+                echo -e "${YELLOW}$(sanitize "$line")${NC}"
             else
-                echo -e "${GREEN}$line${NC}"
+                echo -e "${GREEN}$(sanitize "$line")${NC}"
             fi
         done < <(df -h 2>/dev/null | grep -E "^(/dev/|Filesystem|/)" | awk '{printf "%-20s %-8s %-8s %-8s %-6s %s\n", $1, $2, $3, $4, $5, $6}')
     fi
@@ -346,7 +423,7 @@ top_processes() {
                 pid=$(echo "$line" | awk '{print $2}')
                 cpu=$(echo "$line" | awk '{print $3}')
                 cmd=$(echo "$line" | awk '{print $11}')
-                echo -e "$line"
+                echo -e "$(sanitize "$line")"
 
                 if command_exists bc && [[ $cpu =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( $(echo "$cpu > 50" | bc -l 2>/dev/null) )); then
                     # Exclude ps itself and the debug script — they spike briefly during collection
@@ -360,7 +437,7 @@ top_processes() {
                 pid=$(echo "$line" | awk '{print $2}')
                 cpu=$(echo "$line" | awk '{print $3}')
                 cmd=$(echo "$line" | awk '{print $11}')
-                echo -e "$line"
+                echo -e "$(sanitize "$line")"
 
                 if command_exists bc && [[ $cpu =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( $(echo "$cpu > 50" | bc -l 2>/dev/null) )); then
                     # Exclude ps itself and the debug script — they spike briefly during collection
@@ -408,10 +485,10 @@ kernel_messages() {
     if command_exists dmesg; then
         while read line; do
             if [[ $line == *"error"* ]] || [[ $line == *"fail"* ]] || [[ $line == *"Error"* ]]; then
-                echo -e "${RED}$line${NC}"
+                echo -e "${RED}$(sanitize "$line")${NC}"
                 add_abnormality "Error in kernel messages: $line"
             else
-                echo -e "${WHITE}$line${NC}"
+                echo -e "${WHITE}$(sanitize "$line")${NC}"
             fi
         done < <(dmesg -T 2>/dev/null | tail -10)
     fi
@@ -422,7 +499,7 @@ wifi_networks() {
         print_section "📡 WIFI INFORMATION"
 
         iwconfig 2>/dev/null | grep -E "ESSID|Mode|Frequency|Quality" | while read line; do
-            echo "  $line"
+            echo -e "  $(sanitize "$line")"
         done
     fi
 }
@@ -430,18 +507,26 @@ wifi_networks() {
 check_suid_binaries() {
     print_section "🔑 SUID/SGID BINARY AUDIT"
 
+    if [[ $QUICK_MODE -eq 1 ]]; then
+        echo -e "  ${YELLOW}Skipped (--quick)${NC}"
+        INCOMPLETE_REASONS+=("SUID/SGID scan skipped (--quick)")
+        return
+    fi
+
     echo -e "${GREEN}Scanning for SUID/SGID binaries...${NC}"
+    local scan_roots
+    mapfile -t scan_roots < <(local_mount_points)
     # Exclude: /timeshift/ (backup snapshots of live system), /opt (browser sandboxes like chrome-sandbox are legitimate)
     local suspicious_paths=()
     while read -r file; do
         dir=$(dirname "$file")
         if [[ ! "$dir" =~ ^(/usr/bin|/usr/sbin|/bin|/sbin|/usr/lib|/usr/libexec|/usr/local/bin|/usr/local/sbin|/opt) ]]; then
-            echo -e "  ${RED}⚠️  Suspicious SUID/SGID: $file${NC}"
+            echo -e "  ${RED}⚠️  Suspicious SUID/SGID: $(sanitize "$file")${NC}"
             add_abnormality "Suspicious SUID/SGID binary outside standard path: $file"
         else
-            echo -e "  ${GREEN}✓ $file${NC}"
+            echo -e "  ${GREEN}✓ $(sanitize "$file")${NC}"
         fi
-    done < <(find / -xdev -perm /6000 -type f 2>/dev/null | grep -v "^/timeshift/\|^/var/lib/containerd/\|^/var/lib/docker/\|^/var/lib/snapd/\|^/usr/share/code/")
+    done < <(find "${scan_roots[@]}" -xdev -perm /6000 -type f 2>/dev/null | grep -v "^/timeshift/\|^/var/lib/containerd/\|^/var/lib/docker/\|^/var/lib/snapd/\|^/usr/share/code/\|/\.local/share/containers/storage/")
 }
 
 check_crontabs() {
@@ -453,9 +538,9 @@ check_crontabs() {
         if [ -f "$cronfile" ]; then
             entries=$(grep -v "^#\|^$" "$cronfile" 2>/dev/null)
             if [[ -n "$entries" ]]; then
-                echo -e "  ${CYAN}[$cronfile]${NC}"
+                echo -e "  ${CYAN}[$(sanitize "$cronfile")]${NC}"
                 while read -r entry; do
-                    echo "    $entry"
+                    echo -e "    $(sanitize "$entry")"
                     # Flag lines that actually execute suspicious commands (not just check if tools exist with -x/-f)
                     if [[ "$entry" =~ (wget[[:space:]]+http|curl[[:space:]]+-[a-zA-Z]*[oO][[:space:]]|[[:space:]]/tmp/[^[:space:]]|[[:space:]]/dev/shm/[^[:space:]]|bash[[:space:]]+-i|nc[[:space:]]+-e|ncat[[:space:]]+-e|python[0-9.]*[[:space:]]+-c[[:space:]]|perl[[:space:]]+-e[[:space:]].*socket) ]]; then
                         add_abnormality "Suspicious cron entry in $cronfile: $entry"
@@ -471,9 +556,9 @@ check_crontabs() {
     while read -r user; do
         cron_out=$(crontab -u "$user" -l 2>/dev/null | grep -v "^#\|^$")
         if [[ -n "$cron_out" ]]; then
-            echo -e "  ${CYAN}[$user]${NC}"
+            echo -e "  ${CYAN}[$(sanitize "$user")]${NC}"
             while read -r entry; do
-                echo "    $entry"
+                echo -e "    $(sanitize "$entry")"
                 if [[ "$entry" =~ (wget[[:space:]]+http|curl[[:space:]]+-[a-zA-Z]*[oO][[:space:]]|[[:space:]]/tmp/[^[:space:]]|[[:space:]]/dev/shm/[^[:space:]]|bash[[:space:]]+-i|nc[[:space:]]+-e|ncat[[:space:]]+-e|python[0-9.]*[[:space:]]+-c[[:space:]]|perl[[:space:]]+-e[[:space:]].*socket) ]]; then
                     add_abnormality "Suspicious cron entry for user $user: $entry"
                     echo -e "    ${RED}⚠️  Suspicious command detected!${NC}"
@@ -495,8 +580,8 @@ check_tmp_processes() {
             cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | head -c 80)
 
             if [[ "$target" =~ ^(/tmp|/dev/shm|/var/tmp) ]] || [[ "$target" == *"(deleted)"* ]]; then
-                echo -e "  ${RED}⚠️  PID $pid binary: $target${NC}"
-                echo -e "     CMD: $cmdline"
+                echo -e "  ${RED}⚠️  PID $pid binary: $(sanitize "$target")${NC}"
+                echo -e "     CMD: $(sanitize "$cmdline")"
                 add_abnormality "Process PID $pid running from suspicious location: $target"
                 found=1
             fi
@@ -506,7 +591,7 @@ check_tmp_processes() {
     # Also check /dev/shm and memfd (fileless malware)
     echo -e "\n${GREEN}Checking /dev/shm for executables:${NC}"
     while read -r f; do
-        echo -e "  ${RED}⚠️  Executable in /dev/shm: $f${NC}"
+        echo -e "  ${RED}⚠️  Executable in /dev/shm: $(sanitize "$f")${NC}"
         add_abnormality "Executable found in /dev/shm: $f"
         found=1
     done < <(find /dev/shm /run/shm 2>/dev/null -type f -executable)
@@ -529,7 +614,7 @@ check_ssh_keys() {
         fi
         key_count=$(grep -c "ssh-" "$keyfile" 2>/dev/null)
         key_count=${key_count:-0}
-        echo -e "  ${CYAN}$keyfile${NC} (owner: $owner, keys: $key_count)"
+        echo -e "  ${CYAN}$(sanitize "$keyfile")${NC} (owner: $(sanitize "$owner"), keys: $key_count)"
 
         if [[ "$key_count" -gt "$SSH_KEY_WARNING_THRESHOLD" ]]; then
             add_abnormality "Large number of SSH keys ($key_count) in $keyfile"
@@ -539,7 +624,7 @@ check_ssh_keys() {
         # Flag command= overrides and unusual options
         while read -r keyline; do
             if [[ "$keyline" =~ ^(command=|permitopen=|tunnel=) ]]; then
-                echo -e "    ${YELLOW}⚠️  Restricted key with command override: ${keyline:0:60}...${NC}"
+                echo -e "    ${YELLOW}⚠️  Restricted key with command override: $(sanitize "${keyline:0:60}")...${NC}"
                 add_abnormality "SSH key with command restriction in $keyfile (possible backdoor)"
             fi
         done < <(grep -v "^#\|^$" "$keyfile" 2>/dev/null)
@@ -551,6 +636,30 @@ check_ssh_keys() {
     fi
 }
 
+# Linux Mint / KDE system tools that ship with NOPASSWD sudo rules.
+SAFE_NOPASSWD_TOOLS='mintdrivers|mintupdate|mint-refresh-cache|dpkg_lock_check|kdesu_stub'
+SUDO_TAG_REGEX='^(NO)?(PASSWD|SETENV|EXEC|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT)$'
+
+# True only when every command a sudoers rule grants is a known system tool
+# under /usr. Matching anywhere in the line let a trailing comment or one
+# extra command ("NOPASSWD: ALL # mintupdate") pass as safe. Rules with
+# several host specs, Cmnd_Aliases or ALL are never whitelisted.
+sudo_rule_is_whitelisted() {
+    local rule="${1%%#*}"
+    [[ "$rule" == *=* ]] || return 1
+    local grants token found_command=1
+    # Drop run-as specs like (ALL:ALL) so their colon is not read as a separator
+    grants=$(sed 's/([^)]*)//g' <<< "${rule#*=}")
+    while read -r token; do
+        [[ -z "$token" ]] && continue
+        [[ "$token" =~ $SUDO_TAG_REGEX ]] && continue
+        [[ "$token" == *=* ]] && return 1
+        [[ "$token" =~ ^/usr/[^[:space:]]*($SAFE_NOPASSWD_TOOLS) ]] || return 1
+        found_command=0
+    done < <(tr ',:' '\n' <<< "$grants")
+    return $found_command
+}
+
 check_passwd_integrity() {
     print_section "👤 PASSWD & SUDOERS INTEGRITY"
 
@@ -560,11 +669,11 @@ check_passwd_integrity() {
     while read -r line; do
         uname=$(echo "$line" | cut -d: -f1)
         if [[ "$uname" != "root" ]]; then
-            echo -e "  ${RED}⚠️  Non-root UID 0 account: $uname${NC}"
+            echo -e "  ${RED}⚠️  Non-root UID 0 account: $(sanitize "$uname")${NC}"
             add_abnormality "Unexpected UID 0 account found: $uname"
             found_uid0=1
         else
-            echo -e "  ${GREEN}✓ $uname (expected)${NC}"
+            echo -e "  ${GREEN}✓ $(sanitize "$uname") (expected)${NC}"
         fi
     done < <(awk -F: '($3 == 0) {print}' /etc/passwd)
     [[ $found_uid0 -eq 0 ]] && echo -e "  ${GREEN}✓ Only root has UID 0${NC}"
@@ -576,21 +685,27 @@ check_passwd_integrity() {
         uname=$(echo "$line" | cut -d: -f1)
         hash=$(echo "$line" | cut -d: -f2)
         if [[ "$hash" == "" ]] || [[ "$hash" == "::" ]]; then
-            echo -e "  ${RED}⚠️  No password set for: $uname${NC}"
+            echo -e "  ${RED}⚠️  No password set for: $(sanitize "$uname")${NC}"
             add_abnormality "Account with no password: $uname"
             found_nopass=1
         fi
-    done < <(cat /etc/shadow 2>/dev/null || awk -F: '{print $1":"$2}' /etc/passwd)
-    [[ $found_nopass -eq 0 ]] && echo -e "  ${GREEN}✓ All accounts have passwords${NC}"
+    done < <(cat /etc/shadow 2>/dev/null)
+    # Without root /etc/shadow is unreadable; /etc/passwd only says "x"
+    if [[ ! -r /etc/shadow ]]; then
+        echo -e "  ${YELLOW}Skipped: /etc/shadow not readable (run as root)${NC}"
+        INCOMPLETE_REASONS+=("Empty-password check skipped (/etc/shadow not readable)")
+    elif [[ $found_nopass -eq 0 ]]; then
+        echo -e "  ${GREEN}✓ All accounts have passwords${NC}"
+    fi
 
     # Sudoers check
     echo -e "\n${GREEN}Sudo privileges:${NC}"
     if [ -f /etc/sudoers ]; then
         while read -r line; do
-            echo "  $line"
+            echo -e "  $(sanitize "$line")"
             # NOPASSWD: skip if it's a known safe system path (Mint/Ubuntu system tools)
             if [[ "$line" =~ NOPASSWD ]] && [[ ! "$line" =~ ^# ]]; then
-                if [[ ! "$line" =~ (mintdrivers|mintupdate|mint-refresh-cache|dpkg_lock_check|kdesu_stub) ]]; then
+                if ! sudo_rule_is_whitelisted "$line"; then
                     echo -e "  ${YELLOW}⚠️  NOPASSWD sudo rule detected${NC}"
                     add_abnormality "Passwordless sudo rule: $line"
                 fi
@@ -606,12 +721,12 @@ check_passwd_integrity() {
     if [ -d /etc/sudoers.d ]; then
         for f in /etc/sudoers.d/*; do
             [ -f "$f" ] || continue
-            echo -e "  ${CYAN}[sudoers.d: $(basename "$f")]${NC}"
+            echo -e "  ${CYAN}[sudoers.d: $(sanitize "$(basename "$f")")]${NC}"
             while read -r line; do
-                echo "    $line"
+                echo -e "    $(sanitize "$line")"
                 # Whitelist known Linux Mint system NOPASSWD rules and standard Defaults entries
                 if [[ "$line" =~ NOPASSWD|ALL.*ALL ]]; then
-                    if [[ ! "$line" =~ (mintdrivers|mintupdate|mint-refresh-cache|dpkg_lock_check|kdesu_stub|pwfeedback|use_pty) ]]; then
+                    if [[ ! "$line" =~ ^Defaults.*(pwfeedback|use_pty) ]] && ! sudo_rule_is_whitelisted "$line"; then
                         add_abnormality "Suspicious sudoers.d rule in $f: $line"
                         echo -e "    ${RED}⚠️  Suspicious rule!${NC}"
                     fi
@@ -666,7 +781,7 @@ check_recent_modifications() {
         else
             mod_time=$(stat -c '%y' "$file" 2>/dev/null | cut -d'.' -f1)
         fi
-        echo -e "  ${RED}⚠️  Modified: $file ($mod_time)${NC}"
+        echo -e "  ${RED}⚠️  Modified: $(sanitize "$file") ($mod_time)${NC}"
         add_abnormality "System binary recently modified: $file"
         found=1
     done < <(find "${search_dirs[@]}" $baseline -type f 2>/dev/null)
@@ -687,7 +802,7 @@ check_login_history() {
             echo -e "  ${YELLOW}⚠️  Login from public IP: $line${NC}"
             add_abnormality "Login from public IP detected: $ip"
         else
-            echo "  $line"
+            echo -e "  $(sanitize "$line")"
         fi
     done < <(last -n 15 2>/dev/null | head -15)
 
@@ -699,16 +814,20 @@ check_login_history() {
     else
         fail_count=0
     fi
-    if [[ "$fail_count" -gt 10 ]]; then
+    # lastb needs to read /var/log/btmp, which is root-only
+    if [[ $EUID -ne 0 ]]; then
+        echo -e "  ${YELLOW}Skipped: failed logins need root to read${NC}"
+        INCOMPLETE_REASONS+=("Failed-login check skipped (not root)")
+    elif [[ "$fail_count" -gt 10 ]]; then
         echo -e "  ${RED}⚠️  High number of failed logins: $fail_count (possible brute force)${NC}"
         add_abnormality "High failed login count: $fail_count attempts"
         lastb -n 10 2>/dev/null | head -10 | while read -r line; do
-            echo "  $line"
+            echo -e "  $(sanitize "$line")"
         done
     elif [[ "$fail_count" -gt 0 ]]; then
         echo -e "  ${YELLOW}$fail_count failed attempts (last 20 records)${NC}"
         lastb -n 5 2>/dev/null | head -5 | while read -r line; do
-            echo "  $line"
+            echo -e "  $(sanitize "$line")"
         done
     else
         echo -e "  ${GREEN}✓ No recent failed logins${NC}"
@@ -717,20 +836,28 @@ check_login_history() {
     # Currently logged in users
     echo -e "\n${GREEN}Currently logged in:${NC}"
     who | while read -r line; do
-        echo "  $line"
+        echo -e "  $(sanitize "$line")"
     done
 }
 
 check_world_writable() {
     print_section "🌍 WORLD-WRITABLE FILES (outside /tmp & /proc)"
 
+    if [[ $QUICK_MODE -eq 1 ]]; then
+        echo -e "  ${YELLOW}Skipped (--quick)${NC}"
+        INCOMPLETE_REASONS+=("World-writable scan skipped (--quick)")
+        return
+    fi
+
     echo -e "${GREEN}Scanning for world-writable files...${NC}"
+    local scan_roots
+    mapfile -t scan_roots < <(local_mount_points)
     found=0
     while read -r file; do
-        echo -e "  ${YELLOW}⚠️  World-writable: $file${NC}"
+        echo -e "  ${YELLOW}⚠️  World-writable: $(sanitize "$file")${NC}"
         add_abnormality "World-writable file found: $file"
         found=1
-    done < <(find / -xdev -type f -perm -0002 2>/dev/null | grep -v "^/tmp\|^/proc\|^/sys\|^/dev\|^/home/.*\.ecryptfs\|^/home/.*\.Private\|^/var/lib/containerd/\|^/var/lib/docker/\|^/var/ossec/")
+    done < <(find "${scan_roots[@]}" -xdev -type f -perm -0002 2>/dev/null | grep -v "^/tmp\|^/proc\|^/sys\|^/dev\|^/home/.*\.ecryptfs\|^/home/.*\.Private\|^/var/lib/containerd/\|^/var/lib/docker/\|/\.local/share/containers/storage/\|^/var/ossec/")
 
     if [[ $found -eq 0 ]]; then
         echo -e "  ${GREEN}✓ No suspicious world-writable files found${NC}"
@@ -744,18 +871,23 @@ check_hidden_files() {
     found=0
     # Exclude normal X11/display manager socket files which legitimately live as hidden files in /tmp
     while read -r file; do
-        echo -e "  ${RED}⚠️  Hidden file: $file${NC}"
+        echo -e "  ${RED}⚠️  Hidden file: $(sanitize "$file")${NC}"
         add_abnormality "Hidden file in temp directory: $file"
         found=1
     done < <(find /tmp /var/tmp /dev/shm 2>/dev/null -name ".*" -not -name ".." -not -name "." \
         | grep -v "^/tmp/\.X[0-9]*-lock$\|^/tmp/\.X11-unix\|^/tmp/\.XIM-unix\|^/tmp/\.ICE-unix\|^/tmp/\.font-unix")
 
     echo -e "\n${GREEN}Scanning home directories for unexpected hidden executables:${NC}"
+    # Exclude by exact file name or directory only. A substring match on
+    # ".config" would hide ~/.config/autostart and ~/.config/systemd/user,
+    # two common persistence spots.
     while read -r file; do
-        echo -e "  ${YELLOW}⚠️  Hidden executable: $file${NC}"
+        echo -e "  ${YELLOW}⚠️  Hidden executable: $(sanitize "$file")${NC}"
         add_abnormality "Hidden executable in home directory: $file"
         found=1
-    done < <(find /home /root -maxdepth 4 -name ".*" -type f -executable 2>/dev/null | grep -v ".bashrc\|.bash_profile\|.profile\|.bash_logout\|.ssh\|.gnupg\|.config")
+    done < <(find /home /root -maxdepth 4 -name ".*" -type f -executable \
+        -not -name .bashrc -not -name .bash_profile -not -name .profile -not -name .bash_logout \
+        -not -path '*/.ssh/*' -not -path '*/.gnupg/*' 2>/dev/null)
 
     if [[ $found -eq 0 ]]; then
         echo -e "  ${GREEN}✓ No suspicious hidden files found${NC}"
@@ -767,7 +899,17 @@ print_summary() {
     echo -e "${BOLD}${MAGENTA}  📊 ABNORMALITY SUMMARY${NC}"
     echo -e "${BOLD}${MAGENTA}════════════════════════════════════════════════════════════${NC}"
 
-    if [[ $TOTAL_ABNORMALITIES -eq 0 ]]; then
+    if [[ ${#INCOMPLETE_REASONS[@]} -gt 0 ]]; then
+        echo -e "${YELLOW}⚠️  Scan incomplete - a clean result here is not a clean system:${NC}"
+        for reason in "${INCOMPLETE_REASONS[@]}"; do
+            echo -e "  • ${YELLOW}$reason${NC}"
+        done
+        echo
+    fi
+
+    if [[ $TOTAL_ABNORMALITIES -eq 0 ]] && [[ ${#INCOMPLETE_REASONS[@]} -gt 0 ]]; then
+        echo -e "${YELLOW}No abnormalities detected in the checks that ran${NC}"
+    elif [[ $TOTAL_ABNORMALITIES -eq 0 ]]; then
         echo -e "${GREEN}✅ No abnormalities detected - System appears healthy${NC}"
     else
         echo -e "${RED}⚠️  Found $TOTAL_ABNORMALITIES abnormalities:${NC}\n"
@@ -780,6 +922,13 @@ print_summary() {
 # Main execution
 main() {
     print_header
+
+    if [[ $EUID -ne 0 ]]; then
+        echo -e "${RED}${BOLD}⚠️  Not running as root: shadow, failed logins, other users' crontabs,"
+        echo -e "   process owners and kernel messages cannot be read. Results will be incomplete.${NC}"
+        echo -e "${RED}   Run: sudo $0${NC}"
+        INCOMPLETE_REASONS+=("Not run as root (other users' crontabs, process owners and dmesg unreadable)")
+    fi
     system_overview
     load_average
     memory_usage

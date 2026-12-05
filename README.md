@@ -67,7 +67,7 @@ cd sysdebug
 # Run as root (required for full access)
 sudo ./sysdebug.sh
 
-# Quick mode (skips slow checks)
+# Quick mode (skips the full-disk SUID/SGID and world-writable scans)
 sudo ./sysdebug.sh --quick
 
 # Plain text output (no colors)
