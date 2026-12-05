@@ -161,7 +161,11 @@ network_connections() {
 
         echo -e "\n${GREEN}Listening Ports:${NC}"
         while read line; do
-            port=$(echo "$line" | grep -oE ':[0-9]+' | head -1 | cut -d':' -f2)
+            # Column 4 is the local address; the port follows its last colon,
+            # which also holds for IPv6 like [2001:db8::1]:443
+            local_address=$(echo "$line" | awk '{print $4}')
+            port="${local_address##*:}"
+            [[ "$port" =~ ^[0-9]+$ ]] || port=""
             # ss -p shows the owner as users:(("name",pid=..)); empty when not root
             listener=$(echo "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
             echo -e "  $(sanitize "$line")"
@@ -266,43 +270,90 @@ network_devices() {
             fi
             echo "  $ip - $hw"
         done < <(tail -n +2 /proc/net/arp | head -10)
-
-        # Check for ARP spoofing
-        echo -e "\n${GREEN}Checking for ARP Spoofing:${NC}"
-        while read ip; do
-            macs=$(grep "$ip " /proc/net/arp | awk '{print $4}' | sort -u | grep -v "^00:00:00:00:00:00$")
-            mac_count=$(echo "$macs" | grep -c .)
-            if [[ "$mac_count" -gt 1 ]]; then
-                mac_list=$(echo "$macs" | tr '\n' ' ')
-                add_abnormality "Possible ARP spoofing: IP $ip resolves to multiple MACs: $mac_list"
-            fi
-        done < <(tail -n +2 /proc/net/arp | awk '{print $1}' | sort -u)
     fi
+
+    # The kernel keeps one MAC per IP, so a spoofer shows up the other way
+    # round: one MAC answering for several IPs on the same interface
+    # (typically the gateway's IP plus its own). Runs whether or not `arp`
+    # is installed.
+    if [ -r /proc/net/arp ]; then
+        echo -e "\n${GREEN}Checking for ARP Spoofing:${NC}"
+        local spoof_found=0
+        while read -r hw_addr device ip_list; do
+            add_abnormality "Possible ARP spoofing: MAC $hw_addr on $device answers for several IPs: $ip_list"
+            spoof_found=1
+        done < <(awk 'NR > 1 && $4 != "00:00:00:00:00:00" {
+                          key = $4 " " $6; ips[key] = ips[key] " " $1; count[key]++
+                      }
+                      END { for (key in count) if (count[key] > 1) print key, ips[key] }' /proc/net/arp)
+        [[ $spoof_found -eq 0 ]] && echo -e "  ${GREEN}✓ No MAC address claims more than one IP${NC}"
+    fi
+}
+
+# Print "<input hook chains> <of those that drop or reject>" for nftables.
+# iptables-nft rules, firewalld and ufw on nft backends all show up here.
+nft_input_chain_counts() {
+    nft list ruleset 2>/dev/null | awk '
+        /^[[:space:]]*chain /                     { in_chain = 1; is_input = 0; filters = 0; next }
+        in_chain && /hook input/                  { is_input = 1 }
+        in_chain && /policy drop|(^|[[:space:]])(drop|reject)([[:space:];]|$)/ { filters = 1 }
+        in_chain && /^[[:space:]]*}/              { if (is_input) { hooks++; if (filters) filtered++ }; in_chain = 0 }
+        END                                       { print hooks + 0, filtered + 0 }'
 }
 
 firewall_status() {
     print_section "🛡️ FIREWALL STATUS"
 
-    if command_exists iptables; then
-        if sudo iptables -L 2>/dev/null | grep -q "Chain"; then
-            rules=$(sudo iptables -L | grep -c "ACCEPT\|DROP\|REJECT")
-            echo -e "${GREEN}✅ iptables active ($rules rules)${NC}"
+    # Reading rules needs root. Calling sudo here used to stop the scan at a
+    # password prompt, or fail and report "no firewall" when run without a tty.
+    if [[ $EUID -ne 0 ]]; then
+        echo -e "  ${YELLOW}Skipped: firewall rules need root to read${NC}"
+        INCOMPLETE_REASONS+=("Firewall check skipped (not root)")
+        return
+    fi
 
-            if sudo iptables -L INPUT -n 2>/dev/null | grep -q "ACCEPT.*0.0.0.0/0"; then
-                add_abnormality "Firewall allows ALL incoming connections (INPUT chain ACCEPT policy)"
-            fi
-        else
-            echo -e "${RED}❌ iptables not configured or inactive${NC}"
-            add_abnormality "No iptables firewall rules detected"
+    # Incoming traffic counts as filtered when some INPUT path drops or rejects:
+    # an iptables INPUT policy/rule, or an nftables input-hook chain.
+    local input_filtered=0 any_rules=0
+
+    if command_exists iptables; then
+        local input_policy append_rules input_blocking
+        input_policy=$(iptables -S INPUT 2>/dev/null | awk '$1 == "-P" {print $3}')
+        append_rules=$(iptables -S 2>/dev/null | grep -c '^-A')
+        input_blocking=$(iptables -S INPUT 2>/dev/null | grep -cE -- '-j (DROP|REJECT)')
+        echo -e "  iptables: INPUT policy ${input_policy:-unknown}, $append_rules rules ($input_blocking DROP/REJECT in INPUT)"
+        [[ $append_rules -gt 0 ]] && any_rules=1
+        if [[ "$input_policy" == "DROP" ]] || [[ $input_blocking -gt 0 ]]; then
+            input_filtered=1
         fi
     fi
 
-    if command_exists ufw; then
-        ufw status | head -5
+    if command_exists nft; then
+        local nft_hooks nft_filtered
+        read -r nft_hooks nft_filtered < <(nft_input_chain_counts)
+        echo -e "  nftables: $nft_hooks input chain(s), $nft_filtered drop or reject"
+        [[ $nft_hooks -gt 0 ]] && any_rules=1
+        [[ $nft_filtered -gt 0 ]] && input_filtered=1
     fi
 
+    if command_exists ufw; then
+        echo -e "  ufw: $(ufw status 2>/dev/null | head -1)"
+    fi
     if command_exists firewall-cmd; then
-        firewall-cmd --state 2>/dev/null
+        echo -e "  firewalld: $(firewall-cmd --state 2>/dev/null || echo 'not running')"
+    fi
+
+    if [[ $input_filtered -eq 1 ]]; then
+        echo -e "${GREEN}✅ Incoming traffic is filtered${NC}"
+    elif [[ $any_rules -eq 1 ]]; then
+        echo -e "${RED}❌ Firewall rules exist but nothing drops incoming traffic${NC}"
+        add_abnormality "Firewall allows ALL incoming connections (no INPUT drop/reject)"
+    elif command_exists iptables || command_exists nft; then
+        echo -e "${RED}❌ No firewall rules filter incoming traffic${NC}"
+        add_abnormality "No firewall rules detected"
+    else
+        echo -e "  ${YELLOW}Neither iptables nor nft found - cannot check${NC}"
+        INCOMPLETE_REASONS+=("Firewall check skipped (no iptables or nft)")
     fi
 }
 
@@ -520,7 +571,8 @@ check_suid_binaries() {
     local suspicious_paths=()
     while read -r file; do
         dir=$(dirname "$file")
-        if [[ ! "$dir" =~ ^(/usr/bin|/usr/sbin|/bin|/sbin|/usr/lib|/usr/libexec|/usr/local/bin|/usr/local/sbin|/opt) ]]; then
+        # Anchor at a path boundary so /optx or /usr/binfoo do not pass
+        if [[ ! "$dir" =~ ^(/usr/bin|/usr/sbin|/bin|/sbin|/usr/lib|/usr/libexec|/usr/local/bin|/usr/local/sbin|/opt)(/|$) ]]; then
             echo -e "  ${RED}⚠️  Suspicious SUID/SGID: $(sanitize "$file")${NC}"
             add_abnormality "Suspicious SUID/SGID binary outside standard path: $file"
         else
@@ -528,6 +580,12 @@ check_suid_binaries() {
         fi
     done < <(find "${scan_roots[@]}" -xdev -perm /6000 -type f 2>/dev/null | grep -v "^/timeshift/\|^/var/lib/containerd/\|^/var/lib/docker/\|^/var/lib/snapd/\|^/usr/share/code/\|/\.local/share/containers/storage/")
 }
+
+# Commands that download and run code, open reverse shells or run from temp
+# dirs. Shared by the cron and systemd timer checks. The /tmp patterns need a
+# space before the path; cron lines always have one after the schedule, and
+# the timer check adds one.
+SUSPICIOUS_COMMAND_REGEX='((curl|wget)[^|;]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|da|z|k)?sh([[:space:]]|$)|wget[[:space:]]+http|wget[^|;]*-O[[:space:]]*-([[:space:]]|$)|curl[[:space:]]+-[a-zA-Z]*[oO][[:space:]]|base64[[:space:]]+(-d|--decode)|[[:space:]]/(tmp|var/tmp|dev/shm)/[^[:space:]]|bash[[:space:]]+-i|/dev/(tcp|udp)/|nc[[:space:]]+-e|ncat[[:space:]]+-e|python[0-9.]*[[:space:]]+-c[[:space:]]|perl[[:space:]]+-e[[:space:]].*socket)'
 
 check_crontabs() {
     print_section "⏰ CRONTAB INSPECTION (ALL USERS)"
@@ -542,7 +600,7 @@ check_crontabs() {
                 while read -r entry; do
                     echo -e "    $(sanitize "$entry")"
                     # Flag lines that actually execute suspicious commands (not just check if tools exist with -x/-f)
-                    if [[ "$entry" =~ (wget[[:space:]]+http|curl[[:space:]]+-[a-zA-Z]*[oO][[:space:]]|[[:space:]]/tmp/[^[:space:]]|[[:space:]]/dev/shm/[^[:space:]]|bash[[:space:]]+-i|nc[[:space:]]+-e|ncat[[:space:]]+-e|python[0-9.]*[[:space:]]+-c[[:space:]]|perl[[:space:]]+-e[[:space:]].*socket) ]]; then
+                    if [[ "$entry" =~ $SUSPICIOUS_COMMAND_REGEX ]]; then
                         add_abnormality "Suspicious cron entry in $cronfile: $entry"
                         echo -e "    ${RED}⚠️  Suspicious command detected!${NC}"
                     fi
@@ -559,13 +617,29 @@ check_crontabs() {
             echo -e "  ${CYAN}[$(sanitize "$user")]${NC}"
             while read -r entry; do
                 echo -e "    $(sanitize "$entry")"
-                if [[ "$entry" =~ (wget[[:space:]]+http|curl[[:space:]]+-[a-zA-Z]*[oO][[:space:]]|[[:space:]]/tmp/[^[:space:]]|[[:space:]]/dev/shm/[^[:space:]]|bash[[:space:]]+-i|nc[[:space:]]+-e|ncat[[:space:]]+-e|python[0-9.]*[[:space:]]+-c[[:space:]]|perl[[:space:]]+-e[[:space:]].*socket) ]]; then
+                if [[ "$entry" =~ $SUSPICIOUS_COMMAND_REGEX ]]; then
                     add_abnormality "Suspicious cron entry for user $user: $entry"
                     echo -e "    ${RED}⚠️  Suspicious command detected!${NC}"
                 fi
             done <<< "$cron_out"
         fi
     done < <(cut -f1 -d: /etc/passwd)
+
+    # systemd timers are the other common way to schedule a command
+    if command_exists systemctl; then
+        echo -e "\n${GREEN}Systemd timers:${NC}"
+        while read -r timer; do
+            service=$(systemctl show -p Unit --value "$timer" 2>/dev/null)
+            # ExecStart reads "{ path=... ; argv[]=cmd args ; ... }"; keep argv
+            command_line=$(systemctl show -p ExecStart --value "$service" 2>/dev/null \
+                | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -1)
+            echo -e "  ${CYAN}[$(sanitize "$timer") → $(sanitize "$service")]${NC} $(sanitize "$command_line")"
+            if [[ " $command_line" =~ $SUSPICIOUS_COMMAND_REGEX ]]; then
+                add_abnormality "Suspicious systemd timer $timer runs: $command_line"
+                echo -e "    ${RED}⚠️  Suspicious command detected!${NC}"
+            fi
+        done < <(systemctl list-units --type=timer --all --no-legend --plain 2>/dev/null | awk '{print $1}')
+    fi
 }
 
 check_tmp_processes() {
@@ -601,6 +675,35 @@ check_tmp_processes() {
     fi
 }
 
+# A public key in authorized_keys: key type, then a base64 blob ("AAAA...").
+# Covers ssh-rsa/ed25519, ecdsa-sha2-* and the sk-* security-key types.
+SSH_KEY_REGEX='(^|[[:space:],"])(ssh-|ecdsa-sha2-|sk-)[a-zA-Z0-9@.-]+[[:space:]]+AAAA'
+
+# Print every authorized_keys file sshd may read, one per line: the
+# AuthorizedKeysFile paths for each account in /etc/passwd (service accounts
+# often live outside /home), plus the old fixed locations.
+authorized_key_files() {
+    local key_paths=(.ssh/authorized_keys .ssh/authorized_keys2)
+    local configured
+    # sshd -T prints the effective config; it needs root, else keep the defaults
+    configured=$(sshd -T 2>/dev/null | awk '$1 == "authorizedkeysfile" {$1 = ""; print}')
+    [[ -n "$configured" ]] && read -ra key_paths <<< "$configured"
+
+    {
+        while IFS=: read -r user _ uid _ _ home _; do
+            [[ -n "$home" ]] || continue
+            for path in "${key_paths[@]}"; do
+                [[ "$path" == "none" ]] && continue
+                path="${path//%h/$home}"; path="${path//%u/$user}"
+                path="${path//%U/$uid}"; path="${path//%%/%}"
+                [[ "$path" == /* ]] || path="$home/$path"
+                [[ -f "$path" ]] && echo "$path"
+            done
+        done < /etc/passwd
+        find /home /root /etc/ssh -name "authorized_keys*" -type f 2>/dev/null
+    } | sort -u
+}
+
 check_ssh_keys() {
     print_section "🔐 SSH AUTHORIZED KEYS AUDIT"
 
@@ -612,7 +715,7 @@ check_ssh_keys() {
         else
             owner=$(stat -c '%U' "$keyfile" 2>/dev/null)
         fi
-        key_count=$(grep -c "ssh-" "$keyfile" 2>/dev/null)
+        key_count=$(grep -cE "$SSH_KEY_REGEX" "$keyfile" 2>/dev/null)
         key_count=${key_count:-0}
         echo -e "  ${CYAN}$(sanitize "$keyfile")${NC} (owner: $(sanitize "$owner"), keys: $key_count)"
 
@@ -621,15 +724,17 @@ check_ssh_keys() {
             echo -e "    ${YELLOW}⚠️  Unusually high number of keys${NC}"
         fi
 
-        # Flag command= overrides and unusual options
+        # Flag command= overrides and tunnelling options. Options are a comma
+        # list before the key type and may come in any order (from="..." first).
         while read -r keyline; do
-            if [[ "$keyline" =~ ^(command=|permitopen=|tunnel=) ]]; then
+            key_options=$(sed -E "s/$SSH_KEY_REGEX.*//" <<< "$keyline")
+            if [[ "$key_options" =~ (^|,)(command|permitopen|permitlisten|tunnel)= ]]; then
                 echo -e "    ${YELLOW}⚠️  Restricted key with command override: $(sanitize "${keyline:0:60}")...${NC}"
                 add_abnormality "SSH key with command restriction in $keyfile (possible backdoor)"
             fi
         done < <(grep -v "^#\|^$" "$keyfile" 2>/dev/null)
         found=1
-    done < <(find /home /root /etc/ssh 2>/dev/null -name "authorized_keys" -type f)
+    done < <(authorized_key_files)
 
     if [[ $found -eq 0 ]]; then
         echo -e "  ${GREEN}✓ No authorized_keys files found${NC}"
@@ -739,24 +844,34 @@ check_passwd_integrity() {
 check_recent_modifications() {
     print_section "📝 RECENTLY MODIFIED SYSTEM BINARIES"
 
-    # Use the last apt/dpkg run as baseline — binaries newer than that are suspicious.
-    # Fall back to 24 hours if no apt log found, to avoid mass false positives after updates.
-    local baseline=""
-    local baseline_desc=""
-
-    if [ -f /var/log/apt/history.log ]; then
-        # Get timestamp of last apt install/upgrade operation
-        last_apt=$(grep "^End-Date:" /var/log/apt/history.log | tail -1 | awk '{print $2, $3}')
-        if [[ -n "$last_apt" ]]; then
-            baseline_desc="since last apt operation ($last_apt)"
-            # Find binaries modified more recently than the apt log itself
-            baseline="-newer /var/log/apt/history.log"
+    # Baseline: the newest package-manager record. Binaries changed after the
+    # last install/upgrade were not changed by the package manager. Only files
+    # written by real transactions are used, so a metadata refresh cannot move
+    # the baseline past a tampered binary.
+    # ctime (-cnewer/-cmin), not mtime: `touch` can fake mtime, not ctime.
+    # Falls back to 24 hours when no package record is found.
+    local package_records=(
+        /var/log/apt/history.log /var/log/dpkg.log          # Debian, Ubuntu, Mint
+        /var/lib/rpm/rpmdb.sqlite /var/lib/rpm/Packages.db  # Fedora, RHEL, SUSE
+        /var/lib/rpm/Packages /var/log/zypp/history
+        /var/lib/pacman/local                               # Arch
+    )
+    local newest_record=""
+    for record in "${package_records[@]}"; do
+        [[ -e "$record" ]] || continue
+        if [[ -z "$newest_record" ]] || [[ "$record" -nt "$newest_record" ]]; then
+            newest_record="$record"
         fi
-    fi
+    done
 
-    if [[ -z "$baseline" ]]; then
+    local baseline=()
+    local baseline_desc=""
+    if [[ -n "$newest_record" ]]; then
+        baseline=(-cnewer "$newest_record")
+        baseline_desc="since last package operation ($newest_record, $(date -r "$newest_record" '+%F %T' 2>/dev/null))"
+    else
+        baseline=(-cmin -1440)
         baseline_desc="in last 24 hours"
-        baseline="-mmin -1440"
     fi
 
     # Build a deduplicated list of search dirs (handles merged-usr systems
@@ -784,7 +899,7 @@ check_recent_modifications() {
         echo -e "  ${RED}⚠️  Modified: $(sanitize "$file") ($mod_time)${NC}"
         add_abnormality "System binary recently modified: $file"
         found=1
-    done < <(find "${search_dirs[@]}" $baseline -type f 2>/dev/null)
+    done < <(find "${search_dirs[@]}" "${baseline[@]}" -type f 2>/dev/null)
 
     if [[ $found -eq 0 ]]; then
         echo -e "  ${GREEN}✓ No recently modified system binaries${NC}"
@@ -809,7 +924,8 @@ check_login_history() {
     # Failed logins (brute force indicator)
     echo -e "\n${GREEN}Recent failed logins:${NC}"
     if command_exists lastb; then
-        fail_count=$(lastb -n 20 2>/dev/null | grep -c "^[a-zA-Z]")
+        # Skip lastb's "btmp begins ..." footer, which also starts with a letter
+        fail_count=$(lastb -n 20 2>/dev/null | grep -v '^btmp begins' | grep -c "^[a-zA-Z]")
         fail_count=${fail_count:-0}
     else
         fail_count=0
