@@ -70,13 +70,15 @@ The package manager also refreshes its metadata during this check. With an outbo
 
 | Section | Screenshot |
 |---------|------------|
-| System overview | ![Overview](images/overview.png) |
+| System overview and memory per program | ![Overview](images/overview.png) |
 | Network | ![Network](images/network.png) |
+| Established connections | ![Connections](images/connections.png) |
 | Listening ports | ![Listening](images/listening.png) |
 | Firewall | ![Firewall](images/firewall.png) |
 | Processes | ![Process](images/process.png) |
-| Login history | ![History](images/history.png) |
-| Cron jobs | ![Crontab](images/crontab.png) |
+| SSH keys, sudoers and login history | ![History](images/history.png) |
+| Cron jobs and systemd timers | ![Crontab](images/crontab.png) |
+| Vulnerability check and summary | ![CVE check](images/cve.png) |
 
 </details>
 
