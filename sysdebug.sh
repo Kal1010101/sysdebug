@@ -886,7 +886,7 @@ SUDO_TAG_REGEX='^(NO)?(PASSWD|SETENV|EXEC|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTER
 sudo_rule_is_whitelisted() {
     local rule="${1%%#*}"
     [[ "$rule" == *=* ]] || return 1
-    local grants token found_command=1
+    local grants token command_path found_command=1
     # Drop run-as specs like (ALL:ALL) so their colon is not read as a separator
     # shellcheck disable=SC2001  # removes every (...) group; ${//} can't match lazily
     grants=$(sed 's/([^)]*)//g' <<< "${rule#*=}")
@@ -896,7 +896,14 @@ sudo_rule_is_whitelisted() {
         [[ "$token" == *=* ]] && return 1
         # /usr/bin/../../tmp/mintupdate would match the pattern but run /tmp
         [[ "$token" == *..* ]] && return 1
-        [[ "$token" =~ ^/usr/[^[:space:]]*($SAFE_NOPASSWD_TOOLS) ]] || return 1
+        # A wildcard grants more than the one tool
+        [[ "$token" == *[\*\?\[\\]* ]] && return 1
+        command_path="${token%%[[:space:]]*}"
+        [[ "$command_path" == /usr/* ]] || return 1
+        # Match the file name exactly: /usr/bin/mintupdate-foo and
+        # /usr/lib/mintupdate/anything are not the tool, and a trailing / (a
+        # whole directory) leaves an empty name
+        [[ "${command_path##*/}" =~ ^($SAFE_NOPASSWD_TOOLS)(\.py|\.sh)?$ ]] || return 1
         found_command=0
     done < <(tr ',:' '\n' <<< "$grants")
     return $found_command
