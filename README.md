@@ -70,15 +70,15 @@ The package manager also refreshes its metadata during this check. With an outbo
 
 | Section | Screenshot |
 |---------|------------|
-| System overview, memory per program, disk | ![Overview: hostname, OS and kernel, load average, memory, the top memory users by program measured as PSS, and disk usage with a nearly full USB drive flagged as an abnormality.](images/overview.png) |
-| Network interfaces and ARP cache | ![Network section: local IP addresses, interfaces, the ARP cache with an incomplete entry noted, and the ARP spoofing check passing.](images/network.png) |
-| Established connections | ![Established connections from ss, each public one labelled as a public internet connection.](images/connections.png) |
-| Listening ports | ![Listening ports with the program that owns each one.](images/listening.png) |
-| Firewall and DNS | ![Firewall check reading iptables, nftables and firewalld and reporting that incoming traffic is filtered, then the DNS servers with the local resolver labelled.](images/firewall.png) |
-| Processes | ![Top CPU processes, then the check for processes running from /tmp, /dev/shm or a deleted file, which finds none.](images/process.png) |
-| SSH keys, sudoers and logins | ![Authorized SSH keys with their owner and key count, the UID 0 and empty-password checks, the sudoers rules, and recent logins.](images/history.png) |
-| Cron jobs and systemd timers | ![System cron jobs and the commands each systemd timer runs.](images/crontab.png) |
-| Vulnerability check (--cve) and summary | ![The --cve section: three pending Fedora security advisories, none on CISA's known exploited list, the newest kernel running; then the abnormality summary.](images/cve.png) |
+| System overview, memory per program, disk | <a href="images/overview.png"><img src="images/overview.png" alt="Overview: hostname, OS and kernel, load average, memory, the top memory users by program measured as PSS, and disk usage with a nearly full USB drive flagged as an abnormality."></a> |
+| Network interfaces and ARP cache | <a href="images/network.png"><img src="images/network.png" alt="Network section: local IP addresses, interfaces, the ARP cache with an incomplete entry noted, and the ARP spoofing check passing."></a> |
+| Established connections | <a href="images/connections.png"><img src="images/connections.png" alt="Established connections from ss, each public one labelled as a public internet connection."></a> |
+| Listening ports | <a href="images/listening.png"><img src="images/listening.png" alt="Listening ports with the program that owns each one."></a> |
+| Firewall and DNS | <a href="images/firewall.png"><img src="images/firewall.png" alt="Firewall check reading iptables, nftables and firewalld and reporting that incoming traffic is filtered, then the DNS servers with the local resolver labelled."></a> |
+| Processes | <a href="images/process.png"><img src="images/process.png" alt="Top CPU processes, then the check for processes running from /tmp, /dev/shm or a deleted file, which finds none."></a> |
+| SSH keys, sudoers and logins | <a href="images/history.png"><img src="images/history.png" alt="Authorized SSH keys with their owner and key count, the UID 0 and empty-password checks, the sudoers rules, and recent logins."></a> |
+| Cron jobs and systemd timers | <a href="images/crontab.png"><img src="images/crontab.png" alt="System cron jobs and the commands each systemd timer runs."></a> |
+| Vulnerability check (--cve) and summary | <a href="images/cve.png"><img src="images/cve.png" alt="The --cve section: three pending Fedora security advisories, none on CISA&#x27;s known exploited list, the newest kernel running; then the abnormality summary."></a> |
 
 </details>
 
